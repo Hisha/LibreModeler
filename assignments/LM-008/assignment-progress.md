@@ -1,6 +1,6 @@
 # LM-008 — Progress
 
-**Status**  In progress
+**Status**  Complete
 
 ## Plan
 
@@ -57,7 +57,7 @@ Objective: return backend measurements and evaluate applicable numerical checks 
 | A003 | Acceptance criteria | Required inconclusive checks prevent automatic acceptance | Core + fake tests | `Unavailable` measurement + required check → `Inconclusive` → `decide_promotion` rejects; real test covers the required-Fail path (nonfinite fixture) | Core: Unavailable → every required check Inconclusive → Reject. Fake: Unavailable report → Rejected, hash unchanged. Real: NaN fixture required Fail/Inconclusive → Rejected. | `02-test-workspace.log`, `05-real-blender-checks.log`, `06-fake-executable-checks.log` | Verified |
 | D001 | Verification | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, pack verify | CLI | exit 0 each (with `timeout --kill-after=5s`) | fmt exit 0; clippy `-D warnings` exit 0; workspace tests exit 0 (233 passed, 0 failed, 17 suites); pack verify exit 0 (34 assignments); schema check exit 0. | `00-fmt.log`, `01-clippy.log`, `02-test-workspace.log`, `03-pack-verify.log`, `04-schema-check.log` | Verified |
 | D002 | Deliverable | Evidence saved under `assignments/LM-008/evidence/` | Inspection | Logs/reports/fixture artifacts present (git-ignored; commands + results recorded here) | `00-fmt.log`, `01-clippy.log`, `02-test-workspace.log`, `03-pack-verify.log`, `04-schema-check.log`, `05-real-blender-checks.log`, `06-fake-executable-checks.log` present (dir git-ignored; only `.gitkeep` tracked). | `assignments/LM-008/evidence/` | Verified |
-| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main`; CI checked | Register updated in the implementation commit; commit → push → CI → progress commit sequence pending for this session. | (this file) | Pending |
+| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main`; CI checked | Implementation commit `b463bd8388fa9518f170f3660c3a0fa7ac9742c1` pushed to `origin/main`; CI run `52401209216` completed **success** on that SHA (only the known non-blocking Node.js 20 deprecation annotation for `actions/checkout@v4`); this progress-only commit closes the register | `gh run view 52401209216`, git log | VERIFIED |
 
 ## Work completed
 
@@ -83,6 +83,8 @@ All commands run 2026-12-28 with `timeout --kill-after=5s`; full outputs in `ass
 - Focused evidence: `mesh_checks_real -- --nocapture` → 1 passed, "LM-008 real-Blender checks finished in 9.3s" (`05-real-blender-checks.log`); `blender_bridge lm008` → 2 passed (`06-fake-executable-checks.log`).
 
 Environment: Blender 5.3.0 (`/usr/local/bin/blender`, build 2026-11-10, embedded Python 3.13.13), system python3 3.14.4, jsonschema 4.19.2. CI has no Blender — the real-Blender tests skip there; this local run is the execution evidence.
+
+CI (remote verification of the pushed implementation commit): `gh run watch 52401209216 --exit-status` on commit `b463bd8388fa9518f170f3660c3a0fa7ac9742c1` → `status: completed`, `conclusion: success` (`gh run view`). The run emits only the pre-existing non-blocking Node.js 20 deprecation annotation for `actions/checkout@v4` (infrastructure follow-up, not an assignment defect). CI has no Blender, so the real-Blender suites skip there; their acceptance evidence is the local `05`/`06` logs above.
 
 ## Decisions and limitations
 
