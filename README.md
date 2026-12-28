@@ -126,5 +126,7 @@ The full dependency-ordered plan lives in
 
 ## License
 
-No license has been selected for this repository yet. Until a license file is
-added, no usage rights are granted by default.
+LibreModeler is distributed under the MIT License. See [LICENSE](LICENSE)
+for the full text.
+
+Copyright (c) 2026 LibreModeler contributors.
