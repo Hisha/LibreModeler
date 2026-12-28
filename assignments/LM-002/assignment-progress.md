@@ -32,7 +32,7 @@
 | A003 | Acceptance criteria | Tests cover unit conversion and coordinate conventions | Unit tests | mm↔m, degrees↔radians, Z-up→Y-up handedness-preserving conversion tested | `units.rs`: conversion round-trips, canonical Z-up/right-handed basis check (`ex × ey = ez`), axis-conversion exactness/invertibility/length-preservation/handedness-preservation; re-checked at integration level in `fixtures.rs` | `03-test.log` | VERIFIED |
 | D001 | Verification | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass | CLI | exit 0 each | fmt exit 0; clippy exit 0 (no warnings); test exit 0 — 55 tests pass (42 core unit + 5 CLI + 8 fixture integration) | `02-build.log`, `03-test.log`, `04-fmt.log`, `05-clippy.log` | VERIFIED |
 | D002 | Deliverable | Evidence saved under `assignments/LM-002/evidence/` | Inspection | Logs, environment, hashes | 00-verify-pack.log, 01-environment.txt, 02-build.log, 03-test.log, 04-fmt.log, 05-clippy.log, 06-artifact-hashes.txt (all exit 0); evidence dir is git-ignored except `.gitkeep`, reproduction commands recorded below | this directory | VERIFIED |
-| D003 | Deliverable | `assignment-progress.md` updated; work committed | Inspection | Updated file; commit created (user authorized commits) | This file updated; commit created on `main` and pushed to `origin/main` (authorized) | git log | VERIFIED |
+| D003 | Deliverable | `assignment-progress.md` updated; work committed | Inspection | Updated file; commit created (user authorized commits) | This file updated; commit `fdcb644` created on `main` and pushed to `origin/main` (authorized); CI run `52341563007` passed on GitHub Actions (Ubuntu) | git log, `gh run view` | VERIFIED |
 
 ## Work completed
 
@@ -61,6 +61,8 @@ Notes on two test-harness findings recorded during verification:
 
 - Rust guard patterns are only stable at the top level of a match arm (nested guards inside tuple/struct patterns are experimental, rust-lang/rust#129967); integration tests use match arms with top-level guards accordingly.
 - Raw control characters (e.g. a literal tab) inside JSON strings are rejected by the JSON parser before contract validation runs; deserialization tests use `\u0009` escapes so validation is exercised after unescaping.
+
+CI evidence (GitHub Actions, after push): run `52341563007` on `main` (commit `fdcb644`) — "Rust checks (Ubuntu)" job succeeded in 21s. The prior run `52337882503` (MIT license commit `40373a0`) also completed successfully. CI emits a non-blocking deprecation annotation for `actions/checkout@v4` (Node.js 20); tracked as infrastructure follow-up, not an LM-002 defect.
 
 ## Decisions and limitations
 
