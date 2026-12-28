@@ -35,7 +35,7 @@
 | A003 | Acceptance criteria | Namespaced extensions can be described without core importing adapter code | Integration test + dependency inspection | Extension definition is data defined outside core; core stores/displays results via core types only; dependency direction backends → core | `crates/backends/src/extensions.rs::widget_probe_definition()` (`mock.widget_probe`); `MockAdapter::with_extension` registers definition + capability; test executes it via `execute_operation` and round-trips the result through core contract types (serde); `crates/core/Cargo.toml` has no dependency on the backends crate | evidence/03-test.log (namespaced_extension_runs_through_core_types_only) + Cargo.toml inspection | VERIFIED |
 | D001 | Verification | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass | CLI | exit 0 each | fmt EXIT=0 (evidence/04-fmt.log); clippy EXIT=0 (evidence/05-clippy.log); test EXIT=0, 107 passed / 0 failed (evidence/03-test.log); build EXIT=0 (evidence/02-build.log); verify_assignment_pack EXIT=0 (evidence/00-verify-pack.log) | evidence/00–05 logs | VERIFIED |
 | D002 | Deliverable | Evidence saved under `assignments/LM-004/evidence/` | Inspection | Logs, environment, hashes | 00-verify-pack.log, 01-environment.txt, 02-build.log, 03-test.log, 04-fmt.log, 05-clippy.log, 06-artifact-hashes.txt present (git-ignored per repo convention; commands + results recorded here and in the register) | evidence/ directory | VERIFIED |
-| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main` (authorized); CI checked | Register statuses updated to VERIFIED; commit + push performed (see Handoff); CI checked | this file + git log | VERIFIED |
+| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main` (authorized); CI checked | Register statuses updated to VERIFIED; commit `1fdd8d5` created on `main` and pushed to `origin/main` (authorized); CI run `52354178620` passed on GitHub Actions ("Rust checks (Ubuntu)", 21s) | git log, `gh run view` | VERIFIED |
 
 ## Work completed
 
@@ -74,6 +74,11 @@ Test counts per target (from `evidence/03-test.log`):
 `libremodeler_backends` lib 4, `backend_contract` 1, `mock_adapter` 7,
 `libremodeler` main 0 + `cli` 5, `libremodeler_core` lib 68, `fixtures` 9,
 `storage` 13.
+
+CI evidence (GitHub Actions, after push): run `52354178620` on `main`
+(commit `1fdd8d5`) — "Rust checks (Ubuntu)" job succeeded in 21s. CI emits the
+same non-blocking `actions/checkout@v4` Node.js 20 deprecation annotation as
+prior runs; tracked as infrastructure follow-up, not an LM-004 defect.
 
 ## Decisions and limitations
 
