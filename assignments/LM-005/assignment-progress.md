@@ -1,6 +1,6 @@
 # LM-005 — Progress
 
-**Status** In progress
+**Status** Complete (2026-12-28) — all requirements VERIFIED; see register and Verification below.
 
 ## Plan
 
@@ -34,7 +34,7 @@
 | A003 | Acceptance criteria | A mock run reaches completion or an explicit failure with persisted events | Integration tests | Engine + `MockAdapter` reaches `completed` (happy path) and `failed` (scripted operation failure), with events + state persisted and re-readable from disk | `crates/backends/tests/run_engine_mock.rs` (3 tests: completion with revision chaining rev-000000→rev-000002, `fail_next_operation` → `failed` with structured error, missing capability → `failed`); CLI tests additionally read both outcomes back through `run status` from disk. All pass | evidence/03-test.log | VERIFIED |
 | D001 | Verification | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `python3 tools/verify_assignment_pack.py` pass | CLI | exit 0 each | All four commands exit 0 (see EXIT= lines). Workspace tests: 157 passed, 0 failed across 13 suites. Pack valid: 34 assignments | evidence/00-verify-pack.log, 03-test.log, 04-fmt.log, 05-clippy.log | VERIFIED |
 | D002 | Deliverable | Evidence saved under `assignments/LM-005/evidence/` | Inspection | Logs, environment, hashes (git-ignored per repo convention; commands + results recorded here) | 00-verify-pack.log, 01-environment.txt, 02-build.log, 03-test.log, 04-fmt.log, 05-clippy.log, 06-artifact-hashes.txt all written with command + date + EXIT status (git-ignored per `.gitignore`) | assignments/LM-005/evidence/ | VERIFIED |
-| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main` (authorized); CI checked | Register updated to VERIFIED; commit + push + CI recording pending (two-commit convention from LM-003/LM-004) | pending | In progress |
+| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main` (authorized); CI checked | Register statuses updated to VERIFIED; commit `20c1309` created on `main` and pushed to `origin/main` (authorized); CI run `52368883176` passed on GitHub Actions ("Rust checks (Ubuntu)", 27s) | git log, `gh run view` | VERIFIED |
 
 ## Work completed
 
@@ -57,7 +57,12 @@ All commands run on 2026-12-28 (see `evidence/01-environment.txt`); full outputs
 | `timeout --kill-after=5s 300s cargo clippy --workspace --all-targets -- -D warnings` | EXIT=0 (05-clippy.log) |
 | `python3 tools/verify_assignment_pack.py` | EXIT=0; "Pack valid: 34 assignments, ordered dependencies and design checksum" (00-verify-pack.log) |
 
-Baseline was 107 workspace tests before LM-005; the delta (+50) is: 14 run-engine unit tests (`run.rs`), 1 run-fixture round-trip test (fixtures suite 9→10), 22 run integration tests (`crates/core/tests/run.rs`), 3 mock-adapter engine tests (`crates/backends/tests/run_engine_mock.rs`), 10 CLI command tests (`crates/cli/tests/commands.rs`; the 5 pre-existing bootstrap tests are retained).
+Baseline was 107 workspace tests before LM-005; the delta (+50) is: 14 run-engine unit tests (`run.rs`), 1 run-fixture round-trip test (fixtures suite 9→10), 22 run integration tests (`crates/core/tests/run.rs`), 3 mock-adapter engine tests (`crates/backends/tests/run_engine_mock.rs`), 10 CLI command tests (`crates/cli/tests/commands.rs`; the 5 pre-existing bootstrap tests are retained). Per suite: `libremodeler_backends` lib 4, `backend_contract` 1, `mock_adapter` 7, `run_engine_mock` 3, `libremodeler` main 0 + `cli` 5 + `commands` 10, `libremodeler_core` lib 82, `fixtures` 10, `run` 22, `storage` 13.
+
+CI evidence (GitHub Actions, after push): run `52368883176` on `main`
+(commit `20c1309`) — "Rust checks (Ubuntu)" job succeeded in 27s. CI emits the
+same non-blocking `actions/checkout@v4` Node.js 20 deprecation annotation as
+prior runs; tracked as infrastructure follow-up, not an LM-005 defect.
 
 ## Decisions and limitations
 
@@ -73,10 +78,10 @@ Baseline was 107 workspace tests before LM-005; the delta (+50) is: 14 run-engin
 
 ## Handoff
 
-LM-005 implementation and verification are complete (pending the CI-recording
-second commit per the LM-003/LM-004 convention): run state machine + engine in
-core, run persistence in storage, CLI command families with structured output
-and cancellation hook, docs in `docs/cli.md` and `docs/run-state-machine.md`.
+LM-005 is complete and closed (implementation commit `20c1309`, CI run
+`52368883176` passed): run state machine + engine in core, run persistence in
+storage, CLI command families with structured output and cancellation hook,
+docs in `docs/cli.md` and `docs/run-state-machine.md`.
 
 Limitations carried forward: pending actions are in-memory (no plan-snapshot
 persistence), no crash recovery/resume (LM-015 scope), no run-start CLI
