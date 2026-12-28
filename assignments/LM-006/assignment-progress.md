@@ -1,6 +1,6 @@
 # LM-006 — Progress
 
-**Status**  In progress
+**Status**  Complete (2026-12-28) — all requirements VERIFIED; see register and Verification below.
 
 ## Plan
 
@@ -36,7 +36,7 @@ Empirical Blender CLI findings (probed 2026-12-28, `/tmp/lm006-probe`):
 | A003 | Acceptance criteria | Record real integration evidence separately from mock tests | Evidence inspection | `blender_real` is a separate test target; evidence files distinguish real-run output from fake-executable runs | Separate test target `crates/backends/tests/blender_real.rs`; evidence `07-real-blender.log` (real Blender output) kept separate from `03-test.log` (fake-executable suite) and `08-stress.log` (flake investigation) | evidence/ listing | VERIFIED |
 | D001 | Verification | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `python3 tools/verify_assignment_pack.py` pass | CLI | exit 0 each | All four EXIT=0 (185/185 tests, 15 suites) | 00,03,04,05 logs | VERIFIED |
 | D002 | Deliverable | Evidence saved under `assignments/LM-006/evidence/` | Inspection | Logs, environment, hashes (git-ignored per repo convention; commands + results recorded in the progress file) | `00-verify-pack.log`, `01-environment.txt`, `02-build.log`, `03-test.log`, `04-fmt.log`, `05-clippy.log`, `06-artifact-hashes.txt`, `07-real-blender.log`, `08-stress.log` — all command logs EXIT=0 | evidence/ | VERIFIED |
-| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main` (authorized); CI checked | Register updated to VERIFIED; commit + push + CI recording pending (two-commit convention from LM-003/LM-004/LM-005) | pending | In progress |
+| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main` (authorized); CI checked | Register updated to VERIFIED; implementation commit `e37db5f16ce38f32b08f419812542d04334ece8e` created on `main` and pushed to `origin/main` (authorized); CI run `52382011617` passed on GitHub Actions ("Rust checks (Ubuntu)", 36s); this progress recording follows as the second commit (two-commit convention) | git log, `gh run view` | VERIFIED |
 
 ## Work completed
 
@@ -60,6 +60,13 @@ All commands run on 2026-12-28 (see `evidence/01-environment.txt`); full outputs
 | `timeout --kill-after=5s 300s cargo test -p libremodeler-backends --test blender_real -- --nocapture` | EXIT=0; 2/2 real-Blender tests pass (07-real-blender.log) |
 | `blender_bridge` test binary, `--test-threads=32`, 15 consecutive runs | 0/15 failed runs (08-stress.log) |
 
+CI evidence (GitHub Actions, after push): run `52382011617` on `main`
+(commit `e37db5f16ce38f32b08f419812542d04334ece8e`) — "Rust checks (Ubuntu)"
+job succeeded in 36s. CI emits the known non-blocking Node.js 20 deprecation
+annotation for `actions/checkout@v4` (infra follow-up, not an assignment
+defect). CI has no Blender installed; `blender_real.rs` skips gracefully
+there, so CI covers unit + fake-executable tests.
+
 Baseline was 157 workspace tests before LM-006; the delta (+28) is: 12 new unit tests in `crates/backends/src/blender.rs` (lib suite 4→16), 14 fake-executable integration tests (`crates/backends/tests/blender_bridge.rs`), 2 real-Blender tests (`crates/backends/tests/blender_real.rs`).
 
 **Flake investigation (ETXTBSY)**: during evidence capture the fake-executable suite flaked (~33% of high-parallelism runs; `Text file busy (os error 26)` on spawn of freshly written fakes). Root cause established by standalone repro (`/tmp/opencode/etxtbsy-repro/`): on this kernel (Linux 7.0.0-56-generic, Ubuntu, built 2026-12-07), `execve` of a file the calling process itself just wrote spuriously fails for ~1–5 ms after close, even with no fd holder (verified via `/proc` scan); reproduces on tmpfs and ext4; `fsync`/`O_SYNC` do not help; writing the exec'd file via a helper process (`/bin/cp`) eliminates it (0/1280). **Production is unaffected** — the launcher only execs the pre-installed Blender executable and never executes files it writes (`lm_bridge.py` is read by Blender via `--python`). Fix: `write_fake` materializes fakes via template + `/bin/cp` (writer ≠ exec'er), documented in the test source; post-fix stress 0/15 runs failed at `--test-threads=32` (pre-fix baseline 3/8). Details: `evidence/08-stress.log`.
@@ -81,4 +88,4 @@ Baseline was 157 workspace tests before LM-006; the delta (+28) is: 12 new unit 
 
 ## Handoff
 
-LM-006 implementation complete and verified; commit + push + CI recording pending (two-commit convention). Next eligible assignment: **LM-007 — Add composable Blender mesh operations** (dependency LM-006 satisfied on completion of this commit). Stop here unless the user explicitly asks to continue.
+LM-006 is complete: implemented, verified locally (185/185 tests, fmt/clippy/pack-verify clean), real-Blender integration evidenced separately, committed (`e37db5f`) and pushed, CI green (run `52382011617`). Limitations recorded above: Windows untested (no host), untracked Blender descendants, CI lacks Blender (real tests skip there). Next eligible assignment: **LM-007 — Add composable Blender mesh operations** (dependency LM-006 satisfied). Stop here unless the user explicitly asks to continue.
