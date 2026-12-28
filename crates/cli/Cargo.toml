@@ -1,0 +1,13 @@
+[package]
+name = "libremodeler-cli"
+description = "Command-line entry point for LibreModeler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "libremodeler"
+path = "src/main.rs"
+
+[dependencies]
+libremodeler-core = { workspace = true }

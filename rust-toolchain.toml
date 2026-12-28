@@ -1,0 +1,9 @@
+# Toolchain selection recorded for LM-001.
+# See docs/adr/0002-toolchain-and-dependencies.md for the rationale.
+#
+# rustup users: this file selects the stable channel and installs the
+# formatting and lint components. Distro-packaged cargo/rustc without rustup
+# ignore this file; verify `rustc --version` matches the recorded MSRV.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

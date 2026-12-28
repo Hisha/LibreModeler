@@ -1,0 +1,50 @@
+# Rust build artifacts
+target/
+
+# Python / Blender bridge
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Blender backups
+*.blend1
+*.blend2
+*.blend[0-9]*
+*.blend~
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+.local/
+*.pem
+*.key
+
+# AI model weights
+*.gguf
+*.safetensors
+
+# Generated runtime files
+/outputs/
+/runs/
+/work/
+/tmp/
+
+# Assignment evidence
+assignments/*/evidence/*
+!assignments/*/evidence/.gitkeep
+
+# Editor settings
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log

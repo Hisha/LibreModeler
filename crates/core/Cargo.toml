@@ -1,0 +1,8 @@
+[package]
+name = "libremodeler-core"
+description = "Shared application core for LibreModeler: domain types and services used by all interfaces and adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]

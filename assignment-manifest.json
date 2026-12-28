@@ -1,0 +1,350 @@
+{
+  "pack_version": "0.1",
+  "design_sha256": "11c9c46439bd0a2a4f078192f976a08b21314314e47cbe0bb1d0f1c23f50918b",
+  "assignments": [
+    {
+      "id": "LM-001",
+      "title": "Bootstrap the Rust workspace",
+      "milestone": "M0",
+      "dependencies": [],
+      "optional": false
+    },
+    {
+      "id": "LM-002",
+      "title": "Define domain types and versioned contracts",
+      "milestone": "M0",
+      "dependencies": [
+        "LM-001"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-003",
+      "title": "Implement portable project storage",
+      "milestone": "M0",
+      "dependencies": [
+        "LM-002"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-004",
+      "title": "Implement operation registry and mock backend",
+      "milestone": "M0",
+      "dependencies": [
+        "LM-002"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-005",
+      "title": "Build the CLI and run state machine",
+      "milestone": "M0",
+      "dependencies": [
+        "LM-003",
+        "LM-004"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-006",
+      "title": "Implement Blender discovery and bridge",
+      "milestone": "M1",
+      "dependencies": [
+        "LM-005"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-007",
+      "title": "Add composable Blender mesh operations",
+      "milestone": "M1",
+      "dependencies": [
+        "LM-006"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-008",
+      "title": "Inspect geometry and validate checks",
+      "milestone": "M1",
+      "dependencies": [
+        "LM-007"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-009",
+      "title": "Render reproducible inspection views",
+      "milestone": "M1",
+      "dependencies": [
+        "LM-007",
+        "LM-008"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-010",
+      "title": "Complete the deterministic Blender vertical slice",
+      "milestone": "M1",
+      "dependencies": [
+        "LM-008",
+        "LM-009"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-011",
+      "title": "Add model provider contracts and local transport",
+      "milestone": "M2",
+      "dependencies": [
+        "LM-005"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-012",
+      "title": "Implement visual observation service",
+      "milestone": "M2",
+      "dependencies": [
+        "LM-009",
+        "LM-011"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-013",
+      "title": "Build planning and context management",
+      "milestone": "M2",
+      "dependencies": [
+        "LM-004",
+        "LM-011",
+        "LM-012"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-014",
+      "title": "Connect visual feedback and correction",
+      "milestone": "M2",
+      "dependencies": [
+        "LM-010",
+        "LM-012",
+        "LM-013"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-015",
+      "title": "Harden recovery and revision reconciliation",
+      "milestone": "M2",
+      "dependencies": [
+        "LM-003",
+        "LM-014"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-016",
+      "title": "Expand hard-surface operations",
+      "milestone": "M3",
+      "dependencies": [
+        "LM-007",
+        "LM-008",
+        "LM-015"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-017",
+      "title": "Interpret dimensioned references and aligned views",
+      "milestone": "M3",
+      "dependencies": [
+        "LM-009",
+        "LM-012",
+        "LM-016"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-018",
+      "title": "Benchmark unseen hard-surface tasks",
+      "milestone": "M3",
+      "dependencies": [
+        "LM-014",
+        "LM-015",
+        "LM-016",
+        "LM-017"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-019",
+      "title": "Implement material intent and Blender shading",
+      "milestone": "M4",
+      "dependencies": [
+        "LM-016"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-020",
+      "title": "Add UV and texture validation",
+      "milestone": "M4",
+      "dependencies": [
+        "LM-019"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-021",
+      "title": "Implement export and re-import checks",
+      "milestone": "M4",
+      "dependencies": [
+        "LM-010",
+        "LM-019",
+        "LM-020"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-022",
+      "title": "Implement skeleton and binding contracts",
+      "milestone": "M5",
+      "dependencies": [
+        "LM-007",
+        "LM-019"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-023",
+      "title": "Add keyframe animation and motion inspection",
+      "milestone": "M5",
+      "dependencies": [
+        "LM-022"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-024",
+      "title": "Validate animated asset delivery",
+      "milestone": "M5",
+      "dependencies": [
+        "LM-021",
+        "LM-023"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-025",
+      "title": "Define a CAD workflow and adapter decision",
+      "milestone": "M6",
+      "dependencies": [
+        "LM-008",
+        "LM-021"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-026",
+      "title": "Implement the second backend vertical slice",
+      "milestone": "M6",
+      "dependencies": [
+        "LM-025",
+        "LM-015"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-027",
+      "title": "Validate cross-backend asset conversion",
+      "milestone": "M6",
+      "dependencies": [
+        "LM-026",
+        "LM-021"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-028",
+      "title": "Introduce organic deformation workflows",
+      "milestone": "M6",
+      "dependencies": [
+        "LM-022",
+        "LM-015"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-029",
+      "title": "Evaluate retopology and deformation quality",
+      "milestone": "M6",
+      "dependencies": [
+        "LM-028",
+        "LM-024"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-030",
+      "title": "Add optional authenticated remote workers",
+      "milestone": "M6",
+      "dependencies": [
+        "LM-015",
+        "LM-010",
+        "LM-013"
+      ],
+      "optional": true
+    },
+    {
+      "id": "LM-031",
+      "title": "Build the terminal interface",
+      "milestone": "M7",
+      "dependencies": [
+        "LM-005",
+        "LM-014",
+        "LM-015"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-032",
+      "title": "Build the desktop project interface",
+      "milestone": "M7",
+      "dependencies": [
+        "LM-005",
+        "LM-014",
+        "LM-015",
+        "LM-021"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-033",
+      "title": "Verify platform portability and packaging",
+      "milestone": "M7",
+      "dependencies": [
+        "LM-021",
+        "LM-031",
+        "LM-032"
+      ],
+      "optional": false
+    },
+    {
+      "id": "LM-034",
+      "title": "Complete release acceptance and security review",
+      "milestone": "M7",
+      "dependencies": [
+        "LM-018",
+        "LM-024",
+        "LM-027",
+        "LM-029",
+        "LM-031",
+        "LM-032",
+        "LM-033"
+      ],
+      "optional": false
+    }
+  ]
+}
