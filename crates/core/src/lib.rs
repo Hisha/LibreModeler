@@ -22,6 +22,10 @@
 //! LM-005 adds the run state machine, run events, budgets and the
 //! deterministic run engine in the [`run`] module; see
 //! `docs/run-state-machine.md`.
+//!
+//! LM-008 adds geometry inspection checks (bounds, dimensions,
+//! finite coordinates, applicability-gated manifold) and the revision
+//! promotion gate in the [`checks`] module (DESIGN.md 7.3, 10).
 
 /// Human-readable application name.
 pub const APP_NAME: &str = "LibreModeler";
@@ -40,6 +44,7 @@ pub fn describe() -> String {
 
 pub mod backend;
 pub mod capability;
+pub mod checks;
 pub mod contracts;
 pub mod error;
 pub mod evidence;
@@ -57,6 +62,11 @@ pub use backend::{
     execute_operation,
 };
 pub use capability::{BackendDescriptor, OperationCapability};
+pub use checks::{
+    CheckKind, CheckPlan, CheckReport, CheckResult, CheckSpec, CheckStatus, CheckValue,
+    GeometryMeasurements, MeasurementOutcome, PromotionDecision, TopologySummary, decide_promotion,
+    evaluate_plan,
+};
 pub use contracts::{CONTRACT_VERSION, check_contract_version};
 pub use error::{ContractError, ErrorCategory};
 pub use evidence::{EvidenceKind, EvidenceRef};

@@ -1,17 +1,24 @@
 # Blender discovery, bridge and setup
 
-**Implements:** LM-006 (DESIGN.md sections 3.2, 8.2, 13, 14).
+**Implements:** LM-006 (DESIGN.md sections 3.2, 8.2, 13, 14); LM-008
+geometry checks (DESIGN.md sections 7, 10, 11 — `mesh.inspect`,
+`mesh.create_fixture`, promotion gate).
 **Code:** `crates/backends/src/blender.rs` (launcher and discovery),
+`crates/backends/src/blender_ops.rs` (typed operation payloads),
+`crates/core/src/checks.rs` (check contract, evaluator, promotion gate),
 `adapters/blender/lm_bridge.py` (Python bridge, embedded into the binary at
 build time).
 **Tests:** `crates/backends/tests/blender_bridge.rs` (fake-executable
 integration), `crates/backends/tests/blender_real.rs` (real-Blender
-integration; skips loudly when Blender is absent).
+integration; skips loudly when Blender is absent),
+`crates/backends/tests/mesh_checks_real.rs` (LM-008 real-Blender geometry
+checks; skips loudly when Blender is absent).
 
 This document is normative for the LM-006 bridge protocol and launcher
-behavior, and records the tested Blender versions and installation
-configuration. A subprocess with a restricted environment is **not** a
-security sandbox (DESIGN.md 13.2); section 6 lists the isolation limits.
+behavior, the LM-008 geometry-check contract, and records the tested
+Blender versions and installation configuration. A subprocess with a
+restricted environment is **not** a security sandbox (DESIGN.md 13.2);
+section 6 lists the isolation limits.
 
 ## 1. Architecture
 
@@ -68,8 +75,9 @@ Request (launcher → bridge):
 
 - `operation` — the bridge is the authority on which operations it accepts;
   unknown operations are rejected with a structured `invalid_input` error.
-  The current bridge implements `health` plus the LM-007 scene operations
-  (see [`BRIDGE_OPERATIONS`](../../crates/backends/src/blender.rs) and the
+  The current bridge implements `health`, the LM-007 scene operations and
+  the LM-008 geometry operations (see
+  [`BRIDGE_OPERATIONS`](../../crates/backends/src/blender.rs) and the
   payload table below).
 - `payload` — optional plain data. It is never executed as code
   (DESIGN.md 13.2: no arbitrary model-generated Python). Scene operations
@@ -132,9 +140,73 @@ uniform and strictly positive.
 | `mesh.create_cylinder` | `object_id`, `radius_m`, `height_m`, `segments` (≥ 3) | Exact dimensions `2·radius × 2·radius × height`. |
 | `mesh.create_cube` | `object_id`, `size_m` | `size_m` is the edge length; dimensions `size³`. |
 | `mesh.create_sphere` | `object_id`, `radius_m`, `segments` (≥ 3), `rings` (≥ 2) | UV sphere; bounding box `2·radius` per axis. |
+| `mesh.create_fixture` | `object_id`, `kind` ∈ {`open_plane`, `nonfinite_cube`}, `size_m` | LM-008 deterministic acceptance fixtures: `open_plane` is a single quad (open surface, four boundary edges), `nonfinite_cube` is a cube with one NaN coordinate. The closed fixture class is `mesh.create_cube`. |
+| `mesh.inspect` | `object_id` | LM-008 read-only geometry measurement (bounds, topology, finiteness); never saves. See [LM-008 geometry checks](#lm-008-geometry-checks). |
 | `object.transform` | `object_id`, `translation_m[3]`, `rotation_radians[3]`, `scale` | Sets the world transform; the object must exist. |
 | `object.set_parent` | `child_id`, `parent_id`, `keep_world_transform` (default `true`) | With `keep_world_transform`, the child's world transform is preserved across the re-parent. Self-parenting and cycles are rejected. |
 | `object.join` | `target_id`, `source_ids` (non-empty, distinct, without the target) | Mesh objects only; sources are merged into the target and removed. |
+
+### LM-008 geometry checks
+
+`mesh.inspect` measures one tracked mesh object and returns a measurements
+document (DESIGN.md 10.1 geometry evidence). It is strictly read-only: the
+response's `saved` field is always `false` and the staged scene file is never
+touched, so the accepted revision hash cannot change underneath a check run.
+
+The measurements document carries:
+
+- `bounds_min_m` / `bounds_max_m` — world-space axis-aligned bounds, **or
+  `null`**. JSON cannot carry NaN, so the wire form uses `Option<[f64; 3]>`;
+  the invariant is *bounds present ⟺ `nonfinite_coordinate_count == 0` and
+  `vertex_count > 0`*. Bounds are reported only when the stored coordinates
+  and the world transform are all finite.
+- `vertex_count`, `edge_count`, `face_count` — mesh topology counts.
+- `nonfinite_coordinate_count` — number of non-finite components among the
+  **stored (object-space)** coordinates. Counting components, not world
+  positions, is deliberate: `matrix_world @ v.co` poisons all three
+  components under IEEE 754 (`0.0 * NaN = NaN`), which would overcount one
+  NaN coordinate as three.
+- `boundary_edge_count`, `nonmanifold_edge_count`, `loose_edge_count`,
+  `loose_vertex_count`, `connected_component_count` — topology classification
+  used by the applicability gate below.
+
+`dimensions_m` and `closed` are **derived in core** from the measurements
+(`GeometryMeasurements::dimensions_m()`, `is_closed()`), never wire fields:
+a lying backend must not be able to assert its own dimensions. The
+`mesh.create_fixture` result likewise carries no dimensions — a fixture's
+dimensions are only meaningful once measured by `mesh.inspect`.
+
+Check semantics (core module `checks.rs`; DESIGN.md 10.1–10.2):
+
+- Every check carries a status — `pass`, `fail`, `skipped` or `inconclusive`
+  — plus its value, the declared tolerance (for dimension checks) and any
+  recorded reason.
+- **Bounds**: absent bounds with vertices → `fail`; empty mesh → `skipped`;
+  otherwise `pass`/`fail` on `min ≤ max` per axis.
+- **Dimensions**: the spec must declare finite, non-negative expected
+  extents *and* a tolerance (meters); a spec missing either is rejected at
+  plan validation. Each axis must match within tolerance (boundary passes).
+  Unavailable dimensions → `inconclusive`.
+- **Finite coordinates**: `pass` iff the non-finite count is zero.
+- **Manifold** is applicability-gated: it is only evaluated when the mesh
+  warrants it. `face_count == 0` → `skipped`; non-finite coordinates →
+  `inconclusive` (topology measurement is unreliable); boundary edges > 0 →
+  `skipped` with the recorded reason "open mesh" (an open surface is not a
+  defect, it is outside the check's applicability). Otherwise
+  `pass`/`fail` on boundary, non-manifold and loose edge/vertex counts.
+- **Self-intersection is the declared capability gap** (LM-008 scope
+  boundary: advanced self-intersection detection is deferred): the check is
+  always reported `skipped` with a reason naming the gap, and never blocks
+  promotion. Callers that need it must not treat its absence as a pass.
+
+Promotion gate (DESIGN.md 7.3): `decide_promotion` promotes a staged
+revision **iff no required check is `fail` or `inconclusive`**. A required
+check that is legitimately `skipped` (e.g. manifold on an open mesh) does
+not block; optional checks never block. `StagedScene::promote(&report)`
+applies the decision: `Promoted` records the staged file's hash as the
+`promoted_revision`; `Rejected` leaves the state unchanged, which is how the
+failed revision is marked unusable — automatic acceptance never advances on
+an inconclusive required check.
 
 ### Argument parsing note
 
@@ -255,7 +327,7 @@ being relied on:
 | Deadline expired (child killed and reaped) | `ResourceExhausted` |
 | Spawn failure; exit without a valid response; malformed or protocol-incompatible response; bridge-reported `backend_failure`; unparsable `--version` output | `BackendFailure` |
 
-## 9. Scope boundaries (LM-006, LM-007)
+## 9. Scope boundaries (LM-006, LM-007, LM-008)
 
 - No persistent worker: one bounded process per job (DESIGN.md 3.2).
 - No arbitrary model-generated Python: the bridge is reviewed application
@@ -267,3 +339,14 @@ being relied on:
 - LM-007 has no specialized object generators (e.g. no gear or bracket
   builders) and no `BackendAdapter` registry wiring yet; those remain later
   assignments.
+- LM-008 adds read-only geometry measurement (`mesh.inspect`),
+  deterministic acceptance fixtures (`mesh.create_fixture`; the closed
+  fixture class is `mesh.create_cube`), the core check contract
+  (`checks.rs`: bounds, dimensions, finite coordinates, applicability-gated
+  manifold) and the staged-promotion gate. **Declared capability gap:**
+  advanced self-intersection detection is deferred — the check always
+  reports `skipped` and never blocks (LM-008 scope boundary).
+- The check gate is not wired into `RunEngine` (out of LM-008 scope): the
+  evaluator and `StagedScene::promote` are the integration points for later
+  assignments. Pure evaluation leaves evidence references empty; callers
+  attach them (DESIGN.md 11).

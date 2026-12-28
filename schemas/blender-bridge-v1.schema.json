@@ -27,6 +27,8 @@
         "mesh.create_cylinder",
         "mesh.create_cube",
         "mesh.create_sphere",
+        "mesh.create_fixture",
+        "mesh.inspect",
         "object.transform",
         "object.set_parent",
         "object.join"
@@ -96,6 +98,50 @@
         "properties": {
           "payload": {
             "$ref": "#/$defs/payloadCreateSphere"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.create_fixture"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadCreateFixture"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.inspect"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadInspect"
           }
         },
         "required": [
@@ -303,6 +349,53 @@
         }
       }
     },
+    "payloadCreateFixture": {
+      "description": "Deterministic test-fixture generator (LM-008 acceptance criteria: known closed, open and invalid mesh fixtures). open_plane is a single quad (open surface with four boundary edges); nonfinite_cube is a cube with one NaN vertex coordinate (the invalid class). The closed fixture class is mesh.create_cube. The result deliberately carries no dimensions_m: a fixture's dimensions are only meaningful once measured by mesh.inspect.",
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id",
+        "kind",
+        "size_m"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
+        },
+        "kind": {
+          "description": "Fixture kind; mirrors FIXTURE_KINDS in adapters/blender/lm_bridge.py.",
+          "enum": [
+            "open_plane",
+            "nonfinite_cube"
+          ]
+        },
+        "size_m": {
+          "description": "Edge length in meters (plane extent / cube edge).",
+          "$ref": "#/$defs/positiveNumber"
+        }
+      }
+    },
+    "payloadInspect": {
+      "description": "Read-only geometry measurement of one tracked mesh object (LM-008; DESIGN.md 10.1 geometry evidence). Never writes the staged scene: the response's saved field is always false.",
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
+        }
+      }
+    },
     "payloadCreateSphere": {
       "type": "object",
       "required": [
@@ -449,6 +542,8 @@
                 "mesh.create_cylinder",
                 "mesh.create_cube",
                 "mesh.create_sphere",
+                "mesh.create_fixture",
+                "mesh.inspect",
                 "object.transform",
                 "object.set_parent",
                 "object.join"

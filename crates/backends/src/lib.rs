@@ -20,7 +20,8 @@
 //!   separate from logs, timeouts with kill-and-reap cleanup.
 //! - [`blender_ops`]: typed request builders, staged native-file lifecycle
 //!   and typed result parsers for the composable mesh operations
-//!   (LM-007; DESIGN.md 7, 8.2).
+//!   (LM-007), plus geometry inspection and the revision promotion gate
+//!   (LM-008; DESIGN.md 7.3, 10).
 //! - [`extensions`]: namespaced extension operation definitions shipped as
 //!   plain data outside core.
 //! - [`contract_tests`]: the shared backend contract suite that every
@@ -38,11 +39,13 @@ pub use blender::{
     health_result, probe_autoexec_support, probe_version, run_job,
 };
 pub use blender_ops::{
-    BridgeTransform, CreateResult, DescribeResult, JoinResult, OP_CREATE_CUBE, OP_CREATE_CYLINDER,
-    OP_CREATE_SPHERE, OP_JOIN, OP_SCENE_DESCRIBE, OP_SET_PARENT, OP_TRANSFORM, ObjectRecord,
-    ParentResult, StagedScene, TransformResult, create_cube_request, create_cylinder_request,
-    create_result, create_sphere_request, describe_request, describe_result, join_request,
-    join_result, set_parent_request, set_parent_result, transform_request, transform_result,
+    BridgeTransform, CreateResult, DescribeResult, FixtureKind, FixtureResult, InspectResult,
+    JoinResult, OP_CREATE_CUBE, OP_CREATE_CYLINDER, OP_CREATE_FIXTURE, OP_CREATE_SPHERE, OP_JOIN,
+    OP_MESH_INSPECT, OP_SCENE_DESCRIBE, OP_SET_PARENT, OP_TRANSFORM, ObjectRecord, ParentResult,
+    PromotionOutcome, StagedScene, TransformResult, create_cube_request, create_cylinder_request,
+    create_fixture_request, create_fixture_result, create_result, create_sphere_request,
+    describe_request, describe_result, inspect_request, inspect_result, join_request, join_result,
+    set_parent_request, set_parent_result, transform_request, transform_result,
 };
 pub use extensions::{MOCK_NAMESPACE, widget_probe_definition};
 pub use mock::MockAdapter;

@@ -72,6 +72,34 @@ VALID = [
         ),
     ),
     (
+        "mesh.create_fixture (open_plane)",
+        req(
+            "mesh.create_fixture",
+            {
+                "scene_path": SCENE,
+                "object_id": "plane-1",
+                "kind": "open_plane",
+                "size_m": 2.0,
+            },
+        ),
+    ),
+    (
+        "mesh.create_fixture (nonfinite_cube)",
+        req(
+            "mesh.create_fixture",
+            {
+                "scene_path": SCENE,
+                "object_id": "nan-1",
+                "kind": "nonfinite_cube",
+                "size_m": 1.0,
+            },
+        ),
+    ),
+    (
+        "mesh.inspect",
+        req("mesh.inspect", {"scene_path": SCENE, "object_id": "cube-1"}),
+    ),
+    (
         "object.transform",
         req(
             "object.transform",
@@ -168,6 +196,41 @@ INVALID = [
                 "rings": 1,
             },
         ),
+    ),
+    (
+        "unknown fixture kind",
+        req(
+            "mesh.create_fixture",
+            {
+                "scene_path": SCENE,
+                "object_id": "c",
+                "kind": "torus",
+                "size_m": 1.0,
+            },
+        ),
+    ),
+    (
+        "fixture without size_m",
+        req(
+            "mesh.create_fixture",
+            {"scene_path": SCENE, "object_id": "c", "kind": "open_plane"},
+        ),
+    ),
+    (
+        "fixture size_m zero",
+        req(
+            "mesh.create_fixture",
+            {
+                "scene_path": SCENE,
+                "object_id": "c",
+                "kind": "open_plane",
+                "size_m": 0.0,
+            },
+        ),
+    ),
+    (
+        "inspect without object_id",
+        req("mesh.inspect", {"scene_path": SCENE}),
     ),
     (
         "zero scale",
@@ -277,6 +340,34 @@ ok_response = {
     "status": "ok",
     "result": {"operation": "mesh.create_cube", "object_id": "c", "saved": True},
 }
+inspect_response = {
+    "protocol_version": 1,
+    "request_id": "req-2",
+    "status": "ok",
+    # The inspect result carries no dimensions: measurements come from
+    # mesh.inspect (a NaN coordinate makes Blender's bounding box
+    # undefined), and inspect never saves.
+    "result": {
+        "operation": "mesh.inspect",
+        "scene_path": SCENE,
+        "scene_loaded": True,
+        "object_id": "c",
+        "measurements": {
+            "bounds_min_m": [-0.5, -0.5, -0.5],
+            "bounds_max_m": [0.5, 0.5, 0.5],
+            "vertex_count": 8,
+            "edge_count": 12,
+            "face_count": 6,
+            "nonfinite_coordinate_count": 0,
+            "boundary_edge_count": 0,
+            "nonmanifold_edge_count": 0,
+            "loose_edge_count": 0,
+            "loose_vertex_count": 0,
+            "connected_component_count": 1,
+        },
+        "saved": False,
+    },
+}
 error_response = {
     "protocol_version": 1,
     "request_id": "req-1",
@@ -291,6 +382,7 @@ bad_response = {
 }
 for label, response, should_pass in [
     ("ok response", ok_response, True),
+    ("inspect ok response", inspect_response, True),
     ("error response", error_response, True),
     ("error with unknown category", bad_response, False),
 ]:

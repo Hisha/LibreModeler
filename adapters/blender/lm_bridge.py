@@ -37,7 +37,7 @@ or, on failure::
     {"protocol_version": 1, "request_id": "<id>", "status": "error",
      "error": {"category": "invalid_input", "detail": "..."}}
 
-Operations (LM-007; DESIGN.md 7.2). Every scene operation takes a
+Operations (LM-007, LM-008; DESIGN.md 7.2). Every scene operation takes a
 ``scene_path`` payload field: an absolute path to the staged native
 ``.blend`` file. The job loads that file when it exists and otherwise
 starts from a cleared (empty) scene; a successful mutation is saved back
@@ -68,10 +68,17 @@ SUPPORTED_OPERATIONS = (
     "mesh.create_cylinder",
     "mesh.create_cube",
     "mesh.create_sphere",
+    "mesh.create_fixture",
+    "mesh.inspect",
     "object.transform",
     "object.set_parent",
     "object.join",
 )
+# Deterministic test-fixture generators (LM-008 acceptance criteria:
+# "known closed, open and invalid mesh fixtures"). The closed fixture is
+# the existing mesh.create_cube primitive; these two cover the open and
+# invalid classes. They are fixture generators, not modeling operations.
+FIXTURE_KINDS = ("open_plane", "nonfinite_cube")
 MAX_DETAIL_LEN = 2000
 # Mirrors libremodeler_core::id::MAX_ID_LEN (token rules are validated
 # again here because the bridge is the operation authority).
@@ -405,6 +412,197 @@ def handle_mesh_create(payload, operation):
     }
 
 
+def measure_mesh(obj):
+    """Measures one mesh object (LM-008; DESIGN.md 10.1 geometry evidence).
+
+    ``nonfinite_coordinate_count`` counts non-finite components of the
+    *stored* (object-space) vertex coordinates — the mesh data itself.
+    World-space bounds are computed from ``matrix_world @ v.co`` (meters)
+    and are reported only when the mesh has vertices, every stored
+    coordinate is finite, and the world transform yields finite positions
+    (a NaN coordinate multiplied by a zero matrix entry poisons the whole
+    world position under IEEE 754, so the world domain would overcount;
+    a non-finite transform instead yields null bounds with a zero count,
+    which the core flags as inconsistent and marks inconclusive). JSON
+    cannot carry NaN, so ``null`` bounds keep the invalid fixture
+    representable — the measurement documents itself via the count.
+
+    Edge classification uses bmesh in object space (topology is
+    transform-independent): a boundary edge has one incident face, a
+    non-manifold edge more than two, a loose edge none. Connected
+    components are found by union-find over edges.
+    """
+    import bmesh
+    import math
+
+    mesh = obj.data
+    object_coords = [tuple(vertex.co) for vertex in mesh.vertices]
+    nonfinite = sum(
+        1
+        for coordinate in object_coords
+        for component in coordinate
+        if not math.isfinite(component)
+    )
+    bounds_min = None
+    bounds_max = None
+    if object_coords and nonfinite == 0:
+        world = [obj.matrix_world @ vertex.co for vertex in mesh.vertices]
+        if all(math.isfinite(component) for position in world for component in position):
+            bounds_min = [
+                _clean(min(position[axis] for position in world)) for axis in range(3)
+            ]
+            bounds_max = [
+                _clean(max(position[axis] for position in world)) for axis in range(3)
+            ]
+
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        boundary_edges = sum(1 for edge in bm.edges if len(edge.link_faces) == 1)
+        nonmanifold_edges = sum(1 for edge in bm.edges if len(edge.link_faces) > 2)
+        loose_edges = sum(1 for edge in bm.edges if len(edge.link_faces) == 0)
+        loose_vertices = sum(1 for vertex in bm.verts if len(vertex.link_edges) == 0)
+        parent = list(range(len(bm.verts)))
+
+        def find(index):
+            while parent[index] != index:
+                parent[index] = parent[parent[index]]
+                index = parent[index]
+            return index
+
+        for edge in bm.edges:
+            root_a = find(edge.verts[0].index)
+            root_b = find(edge.verts[1].index)
+            if root_a != root_b:
+                parent[root_a] = root_b
+        components = len({find(vertex.index) for vertex in bm.verts})
+    finally:
+        bm.free()
+
+    return {
+        "bounds_min_m": bounds_min,
+        "bounds_max_m": bounds_max,
+        "vertex_count": len(mesh.vertices),
+        "edge_count": len(mesh.edges),
+        "face_count": len(mesh.polygons),
+        "nonfinite_coordinate_count": nonfinite,
+        "boundary_edge_count": boundary_edges,
+        "nonmanifold_edge_count": nonmanifold_edges,
+        "loose_edge_count": loose_edges,
+        "loose_vertex_count": loose_vertices,
+        "connected_component_count": components,
+    }
+
+
+def handle_mesh_inspect(payload):
+    """Measures one tracked mesh object; read-only, never saves.
+
+    The accepted revision is untouched by inspection: only mutating
+    operations save (DESIGN.md 7.3 staged revisions).
+    """
+    require_payload(payload)
+    reject_unknown_keys(payload, ("scene_path", "object_id"))
+    scene_path = require_scene_path(payload)
+    object_id = require_object_id(payload, "object_id")
+
+    scene_loaded = load_scene(scene_path)
+    obj = require_object(payload, "object_id")
+    if obj.type != "MESH":
+        raise InvalidInputError(
+            "object_id: object '%s' is not a mesh (type %s)" % (object_id, obj.type)
+        )
+    return {
+        "operation": "mesh.inspect",
+        "scene_path": scene_path,
+        "scene_loaded": scene_loaded,
+        "object_id": object_id,
+        "measurements": measure_mesh(obj),
+        # Read-only: the accepted revision is never written by inspect.
+        "saved": False,
+    }
+
+
+def handle_mesh_create_fixture(payload):
+    """Creates one deterministic test-fixture object and saves.
+
+    Fixture kinds (LM-008 acceptance criteria):
+
+    - ``open_plane``: a single quad — an open surface with four boundary
+      edges (the known open fixture);
+    - ``nonfinite_cube``: a cube with one NaN vertex coordinate — the
+      known invalid fixture (exercises the finite-coordinates check and
+      the promotion gate end-to-end).
+
+    The result carries no ``dimensions_m``: a fixture's dimensions are
+    only meaningful once measured by ``mesh.inspect`` (a NaN coordinate
+    makes Blender's own bounding box undefined), so measurements come
+    from the inspect operation instead.
+    """
+    require_payload(payload)
+    reject_unknown_keys(
+        payload, ("scene_path", "object_id", "kind", "size_m")
+    )
+    scene_path = require_scene_path(payload)
+    object_id = require_object_id(payload, "object_id")
+    kind = require_str(payload, "kind")
+    if kind not in FIXTURE_KINDS:
+        raise InvalidInputError(
+            "kind must be one of %s, got %r" % (", ".join(FIXTURE_KINDS), kind)
+        )
+    size_m = require_finite_number(payload, "size_m", minimum=0.0, exclusive=True)
+
+    load_scene(scene_path)
+    if find_object_by_id(object_id) is not None:
+        raise InvalidInputError(
+            "object_id '%s' already exists in scene; object ids must be unique"
+            % object_id
+        )
+
+    import bpy
+
+    if kind == "open_plane":
+        # A single quad: 4 vertices, 4 edges, 1 face, 4 boundary edges.
+        half = size_m / 2.0
+        mesh = bpy.data.meshes.new(object_id)
+        mesh.from_pydata(
+            [
+                (-half, -half, 0.0),
+                (half, -half, 0.0),
+                (half, half, 0.0),
+                (-half, half, 0.0),
+            ],
+            [],
+            [(0, 1, 2, 3)],
+        )
+        obj = bpy.data.objects.new(object_id, mesh)
+        bpy.context.scene.collection.objects.link(obj)
+    else:  # nonfinite_cube
+        bpy.ops.mesh.primitive_cube_add(size=size_m, location=(0.0, 0.0, 0.0))
+        obj = bpy.context.active_object
+        if obj is None or obj.type != "MESH":
+            raise RuntimeError("cube primitive operator did not produce a mesh object")
+        vertex = obj.data.vertices[0]
+        obj.data.vertices[0].co = (float("nan"), vertex.co[1], vertex.co[2])
+
+    obj.name = object_id
+    obj[OBJECT_ID_PROPERTY] = object_id
+    bpy.context.view_layer.update()
+
+    save_scene(scene_path)
+    return {
+        "operation": "mesh.create_fixture",
+        "object_id": object_id,
+        "name": obj.name,
+        "kind": kind,
+        "vertex_count": int(len(obj.data.vertices)),
+        "scene_path": scene_path,
+        "saved": True,
+    }
+
+
 def handle_object_transform(payload):
     require_payload(payload)
     reject_unknown_keys(
@@ -567,6 +765,10 @@ def dispatch(operation, payload):
         return handle_scene_describe(payload)
     if operation in ("mesh.create_cylinder", "mesh.create_cube", "mesh.create_sphere"):
         return handle_mesh_create(payload, operation)
+    if operation == "mesh.create_fixture":
+        return handle_mesh_create_fixture(payload)
+    if operation == "mesh.inspect":
+        return handle_mesh_inspect(payload)
     if operation == "object.transform":
         return handle_object_transform(payload)
     if operation == "object.set_parent":

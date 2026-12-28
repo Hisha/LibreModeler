@@ -18,12 +18,17 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use libremodeler_backends::{
-    BRIDGE_PROTOCOL_VERSION, BRIDGE_SCRIPT, BlenderConfig, BridgeRequest, StagedScene,
-    create_cylinder_request, create_result, describe_request, describe_result, discover,
-    join_request, join_result, run_job, set_parent_request, set_parent_result, transform_request,
-    transform_result,
+    BRIDGE_PROTOCOL_VERSION, BRIDGE_SCRIPT, BlenderConfig, BridgeRequest, FixtureKind,
+    PromotionOutcome, StagedScene, create_cylinder_request, create_fixture_request,
+    create_fixture_result, create_result, describe_request, describe_result, discover,
+    inspect_request, inspect_result, join_request, join_result, run_job, set_parent_request,
+    set_parent_result, transform_request, transform_result,
 };
 use libremodeler_core::ErrorCategory;
+use libremodeler_core::checks::{
+    CheckKind, CheckPlan, CheckSpec, CheckStatus, GeometryMeasurements, MeasurementOutcome,
+    evaluate_plan,
+};
 use libremodeler_core::id::ObjectId;
 use libremodeler_core::units::{Transform, Vector3};
 
@@ -300,6 +305,82 @@ elif op == "object.join":
     result = {"operation": op, "target_id": payload["target_id"],
               "joined_ids": payload["source_ids"], "vertex_count": 16,
               "scene_path": scene, "saved": True}
+else:
+    res = {"protocol_version": req["protocol_version"],
+           "request_id": req["request_id"], "status": "error",
+           "error": {"category": "backend_failure",
+                     "detail": "fake does not implement %s" % op}}
+    with open(sys.argv[2], "w") as fh:
+        json.dump(res, fh)
+    sys.exit(1)
+res = {"protocol_version": req["protocol_version"],
+       "request_id": req["request_id"], "status": "ok", "result": result}
+with open(sys.argv[2], "w") as fh:
+    json.dump(res, fh)
+PYEOF
+exit 0
+"#;
+
+/// LM-008: fake Blender that answers the geometry operations with canned
+/// typed results shaped exactly like the real bridge's responses. The
+/// measurements depend on the requested `object_id` so round-trip and
+/// promotion-gate tests can exercise the closed, open and invalid fixture
+/// classes without a real Blender install:
+///
+/// - `cube-1` (default): a closed unit cube — finite bounds, 8/12/6, no
+///   boundary edges;
+/// - `plane-1`: the open fixture — a single quad with four boundary edges;
+/// - `nan-1`: the invalid fixture — one NaN coordinate, so the wire form
+///   reports `null` bounds (JSON cannot carry NaN) and a count of 1.
+const CHECKS_BODY: &str = r#"#!/bin/sh
+__PREAMBLE__
+__PYTHON3__ - "$REQ" "$RES" <<'PYEOF'
+import json, sys
+req = json.load(open(sys.argv[1]))
+op = req["operation"]
+payload = req.get("payload") or {}
+scene = payload.get("scene_path", "/fake/scene.blend")
+object_id = payload.get("object_id", "fake-object")
+
+def measurements(oid):
+    if oid == "plane-1":
+        return {
+            "bounds_min_m": [-1.0, -1.0, 0.0], "bounds_max_m": [1.0, 1.0, 0.0],
+            "vertex_count": 4, "edge_count": 4, "face_count": 1,
+            "nonfinite_coordinate_count": 0, "boundary_edge_count": 4,
+            "nonmanifold_edge_count": 0, "loose_edge_count": 0,
+            "loose_vertex_count": 0, "connected_component_count": 1,
+        }
+    if oid == "nan-1":
+        return {
+            "bounds_min_m": None, "bounds_max_m": None,
+            "vertex_count": 8, "edge_count": 12, "face_count": 6,
+            "nonfinite_coordinate_count": 1, "boundary_edge_count": 0,
+            "nonmanifold_edge_count": 0, "loose_edge_count": 0,
+            "loose_vertex_count": 0, "connected_component_count": 1,
+        }
+    return {
+        "bounds_min_m": [-0.5, -0.5, -0.5], "bounds_max_m": [0.5, 0.5, 0.5],
+        "vertex_count": 8, "edge_count": 12, "face_count": 6,
+        "nonfinite_coordinate_count": 0, "boundary_edge_count": 0,
+        "nonmanifold_edge_count": 0, "loose_edge_count": 0,
+        "loose_vertex_count": 0, "connected_component_count": 1,
+    }
+
+if op == "mesh.inspect":
+    result = {
+        "operation": op, "scene_path": scene, "scene_loaded": True,
+        "object_id": object_id, "measurements": measurements(object_id),
+        "saved": False,
+    }
+elif op == "mesh.create_fixture":
+    kind = payload.get("kind", "open_plane")
+    vertex_count = 4 if kind == "open_plane" else 8
+    result = {
+        "operation": op, "object_id": object_id, "name": object_id,
+        "kind": kind, "vertex_count": vertex_count,
+        "scene_path": scene, "saved": True,
+    }
 else:
     res = {"protocol_version": req["protocol_version"],
            "request_id": req["request_id"], "status": "error",
@@ -734,5 +815,190 @@ fn staged_scene_rejected_operation_leaves_revision_untouched() {
         staged.accepted_revision_hash().unwrap().expect("staged"),
         before,
         "a rejected operation must leave the accepted revision unchanged"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LM-008: geometry measurement round-trips and the gated promotion commit
+// ---------------------------------------------------------------------------
+
+/// Inspects one object through the launcher and returns the typed
+/// measurements the fake reported for it.
+fn inspect_measurements(staged: &StagedScene, id: &str) -> GeometryMeasurements {
+    let request = inspect_request(staged.scene_path(), &object_id(id)).expect("valid inspect args");
+    let response = staged.run(&request).expect("fake inspect job must succeed");
+    let result = inspect_result(&response).expect("typed inspect result");
+    assert_eq!(result.operation, "mesh.inspect");
+    assert_eq!(result.object_id, id);
+    assert!(
+        !result.saved,
+        "inspect is read-only and must never report a save"
+    );
+    result.measurements
+}
+
+#[test]
+fn lm008_inspect_and_fixture_round_trip_through_launcher_and_parsers() {
+    let test = TestDir::new("checks-roundtrip");
+    let fake = write_fake(test.path(), "blender_checks", CHECKS_BODY);
+    let config = BlenderConfig::new().with_executable(&fake);
+    let staged = StagedScene::new(test.path(), "scene", config);
+
+    // Fixture creation: validated builder -> launcher -> typed parser. The
+    // result deliberately carries no dimensions_m (measurements come from
+    // mesh.inspect).
+    let request = create_fixture_request(
+        staged.scene_path(),
+        FixtureKind::OpenPlane,
+        2.0,
+        &object_id("plane-1"),
+    )
+    .expect("valid fixture args");
+    let response = staged.run(&request).expect("fake fixture job must succeed");
+    let fixture = create_fixture_result(&response).expect("typed fixture result");
+    assert_eq!(fixture.operation, "mesh.create_fixture");
+    assert_eq!(fixture.object_id, "plane-1");
+    assert_eq!(fixture.kind, "open_plane");
+    assert_eq!(fixture.vertex_count, 4);
+    assert!(fixture.saved);
+
+    // Inspect the open fixture: the fake reports the open-plane
+    // measurements (single quad, four boundary edges).
+    let plane = inspect_measurements(&staged, "plane-1");
+    assert_eq!(
+        (plane.vertex_count, plane.edge_count, plane.face_count),
+        (4, 4, 1)
+    );
+    assert_eq!(
+        plane.boundary_edge_count, 4,
+        "the quad has an open boundary"
+    );
+    assert_eq!(plane.nonfinite_coordinate_count, 0);
+    assert!(!plane.is_closed());
+    let (min, max) = (
+        plane.bounds_min_m.expect("bounds"),
+        plane.bounds_max_m.expect("bounds"),
+    );
+    assert_eq!(min, [-1.0, -1.0, 0.0]);
+    assert_eq!(max, [1.0, 1.0, 0.0]);
+
+    // Inspect the closed fixture: finite bounds and a closed topology.
+    let cube = inspect_measurements(&staged, "cube-1");
+    assert_eq!(
+        (cube.vertex_count, cube.edge_count, cube.face_count),
+        (8, 12, 6)
+    );
+    assert_eq!(cube.nonfinite_coordinate_count, 0);
+    assert!(cube.is_closed());
+    assert_eq!(cube.dimensions_m(), Some([1.0, 1.0, 1.0]));
+
+    // Inspect the invalid fixture: JSON cannot carry NaN, so the wire form
+    // reports null bounds and the count documents the defect.
+    let invalid = inspect_measurements(&staged, "nan-1");
+    assert!(invalid.bounds_min_m.is_none());
+    assert!(invalid.bounds_max_m.is_none());
+    assert_eq!(invalid.nonfinite_coordinate_count, 1);
+    assert_eq!(invalid.dimensions_m(), None, "no dimensions without bounds");
+}
+
+#[test]
+fn lm008_gated_promotion_rejects_failing_and_unavailable_reports() {
+    let test = TestDir::new("checks-promotion");
+    let fake = write_fake(test.path(), "blender_checks", CHECKS_BODY);
+    let config = BlenderConfig::new().with_executable(&fake);
+    let mut staged = StagedScene::new(test.path(), "scene", config);
+
+    // An accepted revision exists (written directly; the fake does not
+    // touch the filesystem).
+    std::fs::write(staged.scene_path(), b"accepted revision").unwrap();
+    let before = staged
+        .accepted_revision_hash()
+        .unwrap()
+        .expect("the scene file exists");
+    assert_eq!(staged.promoted_revision(), None, "nothing promoted yet");
+
+    // A plan with two required structural checks.
+    let plan = CheckPlan::try_new(vec![
+        CheckSpec::simple(CheckKind::Bounds, true),
+        CheckSpec::simple(CheckKind::FiniteCoordinates, true),
+    ])
+    .expect("valid check plan");
+
+    // -- Passing report: the closed fixture promotes. -----------------------
+    let cube = inspect_measurements(&staged, "cube-1");
+    let passing = evaluate_plan(
+        &plan,
+        &object_id("cube-1"),
+        &MeasurementOutcome::Measured(cube),
+    );
+    assert!(
+        passing
+            .results
+            .iter()
+            .all(|result| result.status == CheckStatus::Pass),
+        "the closed fixture must pass every required check: {passing:?}"
+    );
+    let outcome = staged.promote(&passing).expect("promotion decision");
+    assert_eq!(
+        outcome,
+        PromotionOutcome::Promoted {
+            revision_hash: before.clone()
+        },
+        "a passing report promotes the staged revision"
+    );
+    assert_eq!(staged.promoted_revision(), Some(before.as_str()));
+
+    // -- Failing report: the invalid fixture is rejected and the promoted
+    //    revision does not advance (the failed revision is marked unusable
+    //    by withholding promotion). ------------------------------------------
+    let invalid = inspect_measurements(&staged, "nan-1");
+    let failing = evaluate_plan(
+        &plan,
+        &object_id("nan-1"),
+        &MeasurementOutcome::Measured(invalid),
+    );
+    let outcome = staged.promote(&failing).expect("promotion decision");
+    let PromotionOutcome::Rejected { reasons } = &outcome else {
+        panic!("the invalid fixture must not promote: {outcome:?}");
+    };
+    assert_eq!(
+        reasons.len(),
+        2,
+        "both required checks block: bounds (fail) and finite coordinates (fail): {reasons:?}"
+    );
+    assert_eq!(
+        staged.promoted_revision(),
+        Some(before.as_str()),
+        "a rejected revision must not advance the promoted revision"
+    );
+    assert_eq!(
+        staged.accepted_revision_hash().unwrap().expect("staged"),
+        before,
+        "rejection never touches the accepted revision file"
+    );
+
+    // -- Unavailable measurement: required checks are inconclusive and block
+    //    automatic acceptance (never silently pass). ------------------------
+    let unavailable = evaluate_plan(
+        &plan,
+        &object_id("cube-1"),
+        &MeasurementOutcome::Unavailable("backend did not return measurements".to_owned()),
+    );
+    assert!(
+        unavailable
+            .results
+            .iter()
+            .all(|result| result.status == CheckStatus::Inconclusive),
+        "an unavailable measurement must make every required check inconclusive: {unavailable:?}"
+    );
+    let outcome = staged.promote(&unavailable).expect("promotion decision");
+    assert!(
+        matches!(outcome, PromotionOutcome::Rejected { .. }),
+        "a required inconclusive check must prevent acceptance: {outcome:?}"
+    );
+    assert_eq!(
+        staged.promoted_revision(),
+        Some(before.as_str()),
+        "an inconclusive revision must not advance the promoted revision"
     );
 }

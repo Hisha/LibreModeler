@@ -33,6 +33,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use libremodeler_core::ContractError;
+use libremodeler_core::checks::{
+    CheckReport, GeometryMeasurements, PromotionDecision, decide_promotion,
+};
 use libremodeler_core::id::ObjectId;
 use libremodeler_core::storage::{StorageError, hash_file};
 use libremodeler_core::units::{Transform, Vector3};
@@ -56,6 +59,11 @@ pub const OP_TRANSFORM: &str = "object.transform";
 pub const OP_SET_PARENT: &str = "object.set_parent";
 /// Bridge operation name: join source objects into a target object.
 pub const OP_JOIN: &str = "object.join";
+/// Bridge operation name: create a deterministic test-fixture object
+/// (LM-008 acceptance fixtures: open and invalid mesh classes).
+pub const OP_CREATE_FIXTURE: &str = "mesh.create_fixture";
+/// Bridge operation name: measure one mesh object (read-only).
+pub const OP_MESH_INSPECT: &str = "mesh.inspect";
 
 // ---------------------------------------------------------------------------
 // Request builders (validate before any job is spawned)
@@ -316,6 +324,98 @@ pub fn join_request(
     ))
 }
 
+/// A deterministic test-fixture kind for [`OP_CREATE_FIXTURE`] (LM-008
+/// acceptance criteria: "known closed, open and invalid mesh fixtures").
+/// The closed class is the existing [`OP_CREATE_CUBE`] primitive; these
+/// kinds cover the open and invalid classes. They are fixture generators,
+/// not modeling operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixtureKind {
+    /// A single quad: an open surface with four boundary edges.
+    OpenPlane,
+    /// A cube with one NaN vertex coordinate: the invalid class that
+    /// exercises the finite-coordinates check and the promotion gate.
+    NonfiniteCube,
+}
+
+impl FixtureKind {
+    /// The wire token the bridge expects (mirrors `FIXTURE_KINDS` in
+    /// `adapters/blender/lm_bridge.py`).
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OpenPlane => "open_plane",
+            Self::NonfiniteCube => "nonfinite_cube",
+        }
+    }
+}
+
+impl std::str::FromStr for FixtureKind {
+    type Err = ContractError;
+
+    /// Parses a wire token into a [`FixtureKind`].
+    ///
+    /// # Errors
+    ///
+    /// [`ContractError::InvalidInput`] on `kind` for unknown tokens.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "open_plane" => Ok(Self::OpenPlane),
+            "nonfinite_cube" => Ok(Self::NonfiniteCube),
+            other => Err(ContractError::invalid_field(
+                "kind",
+                format!("must be one of 'open_plane', 'nonfinite_cube', got '{other}'"),
+            )),
+        }
+    }
+}
+
+/// Builds a validated `mesh.create_fixture` request.
+///
+/// # Errors
+///
+/// As [`create_cube_request`]: non-finite or non-positive `size_m`, or a
+/// relative scene path — before any job is spawned.
+pub fn create_fixture_request(
+    scene_path: &Path,
+    kind: FixtureKind,
+    size_m: f64,
+    object_id: &ObjectId,
+) -> Result<BridgeRequest, ContractError> {
+    let scene = scene_path_string(scene_path)?;
+    let size_m = positive_number("size_m", size_m)?;
+    Ok(BridgeRequest::new(
+        OP_CREATE_FIXTURE,
+        Some(json!({
+            "scene_path": scene,
+            "object_id": object_id.as_str(),
+            "kind": kind.as_str(),
+            "size_m": size_m,
+        })),
+    ))
+}
+
+/// Builds a validated `mesh.inspect` request (read-only measurement of
+/// one tracked mesh object).
+///
+/// # Errors
+///
+/// [`ContractError::InvalidInput`] when the scene path is not absolute —
+/// before any job is spawned.
+pub fn inspect_request(
+    scene_path: &Path,
+    object_id: &ObjectId,
+) -> Result<BridgeRequest, ContractError> {
+    let scene = scene_path_string(scene_path)?;
+    Ok(BridgeRequest::new(
+        OP_MESH_INSPECT,
+        Some(json!({
+            "scene_path": scene,
+            "object_id": object_id.as_str(),
+        })),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Staged native files (DESIGN.md 7.3)
 // ---------------------------------------------------------------------------
@@ -334,6 +434,9 @@ pub struct StagedScene {
     scene_path: PathBuf,
     config: BlenderConfig,
     job_count: AtomicU32,
+    /// SHA-256 of the last revision promoted through the check gate
+    /// (LM-008; DESIGN.md 7.3). `None` until a revision is promoted.
+    promoted_revision: Option<String>,
 }
 
 impl StagedScene {
@@ -347,6 +450,7 @@ impl StagedScene {
             scene_path,
             config,
             job_count: AtomicU32::new(0),
+            promoted_revision: None,
         }
     }
 
@@ -376,6 +480,14 @@ impl StagedScene {
         }
     }
 
+    /// SHA-256 of the last revision promoted through [`Self::promote`],
+    /// or `None` while no revision has been promoted (LM-008;
+    /// DESIGN.md 7.3).
+    #[must_use]
+    pub fn promoted_revision(&self) -> Option<&str> {
+        self.promoted_revision.as_deref()
+    }
+
     /// Runs one bridge job against this staged scene in a fresh job
     /// directory.
     ///
@@ -388,6 +500,73 @@ impl StagedScene {
         let workdir = self.root.join(format!("job-{index:04}"));
         run_job(&self.config, &workdir, request)
     }
+
+    /// The promotion gate (LM-008; DESIGN.md 7.3 — "validate staged
+    /// output before promoting it to the current revision ... mark the
+    /// failed revision unusable").
+    ///
+    /// Promotes the staged revision only when no *required* check of
+    /// `report` is `Fail` or `Inconclusive` (core
+    /// [`decide_promotion`](libremodeler_core::checks::decide_promotion)).
+    ///
+    /// - **Promote**: requires the staged file to exist (a mutation must
+    ///   have saved it); records its SHA-256 as the promoted revision
+    ///   and returns [`PromotionOutcome::Promoted`].
+    /// - **Reject**: the staged file is *not* promoted — it is marked
+    ///   unusable as the current revision by withholding promotion;
+    ///   [`Self::promoted_revision`] stays unchanged and the reasons
+    ///   name each blocking check.
+    ///
+    /// # Errors
+    ///
+    /// [`ContractError::InvalidField`] on `scene_path` when the decision
+    /// is Promote but no staged revision exists yet (nothing to promote);
+    /// [`ContractError::InternalFault`] when the staged file exists but
+    /// cannot be read or hashed.
+    pub fn promote(&mut self, report: &CheckReport) -> Result<PromotionOutcome, ContractError> {
+        match decide_promotion(report) {
+            PromotionDecision::Promote => {
+                let hash = match self.accepted_revision_hash() {
+                    Ok(Some(hash)) => hash,
+                    Ok(None) => {
+                        return Err(ContractError::invalid_field(
+                            "scene_path",
+                            "no staged revision to promote; run a mutating \
+                             operation first",
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(ContractError::InternalFault {
+                            detail: format!("staged revision could not be hashed: {error}"),
+                        });
+                    }
+                };
+                self.promoted_revision = Some(hash.clone());
+                Ok(PromotionOutcome::Promoted {
+                    revision_hash: hash,
+                })
+            }
+            PromotionDecision::Reject { reasons } => Ok(PromotionOutcome::Rejected { reasons }),
+        }
+    }
+}
+
+/// The outcome of [`StagedScene::promote`] (LM-008; DESIGN.md 7.3).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromotionOutcome {
+    /// The staged revision passed its required checks and was promoted
+    /// to the current revision.
+    Promoted {
+        /// SHA-256 of the promoted revision file.
+        revision_hash: String,
+    },
+    /// The staged revision failed a required check (or its measurement
+    /// was inconclusive) and was **not** promoted; it must not be
+    /// treated as the accepted revision.
+    Rejected {
+        /// One reason per blocking (required fail/inconclusive) check.
+        reasons: Vec<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -537,6 +716,51 @@ pub struct JoinResult {
     pub saved: bool,
 }
 
+/// Typed result of `mesh.create_fixture` (LM-008).
+///
+/// Deliberately carries no `dimensions_m`: a fixture's dimensions are
+/// only meaningful once measured by `mesh.inspect` (a NaN coordinate
+/// makes Blender's own bounding box undefined), so measurements come
+/// from the inspect operation instead.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FixtureResult {
+    /// Operation echo (`mesh.create_fixture`).
+    pub operation: String,
+    /// Stable id of the created fixture object.
+    pub object_id: String,
+    /// Final display name assigned by Blender.
+    pub name: String,
+    /// The fixture kind token (`open_plane` or `nonfinite_cube`).
+    pub kind: String,
+    /// Mesh vertex count of the new fixture.
+    pub vertex_count: u64,
+    /// The staged scene path saved with the new revision.
+    pub scene_path: String,
+    /// Whether the accepted revision was saved.
+    pub saved: bool,
+}
+
+/// Typed result of `mesh.inspect` (LM-008): the geometry measurements
+/// the core check evaluator consumes ([`GeometryMeasurements`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectResult {
+    /// Operation echo (`mesh.inspect`).
+    pub operation: String,
+    /// The staged scene path that was measured.
+    pub scene_path: String,
+    /// Whether an existing file was opened (false = cleared empty scene;
+    /// in that case the object cannot exist and the bridge errors).
+    pub scene_loaded: bool,
+    /// Stable id of the measured object.
+    pub object_id: String,
+    /// The geometry measurements (world-space meters; null bounds when
+    /// non-finite coordinates are present — JSON cannot carry NaN).
+    pub measurements: GeometryMeasurements,
+    /// Always false: inspect is read-only and never writes the accepted
+    /// revision (DESIGN.md 7.3 staged revisions).
+    pub saved: bool,
+}
+
 /// Extracts and validates the typed result document of an operation.
 fn parse_result<T: DeserializeOwned>(
     response: &BridgeResponse,
@@ -578,7 +802,9 @@ pub fn describe_result(response: &BridgeResponse) -> Result<DescribeResult, Cont
 }
 
 /// Parses a primitive creation result (any of the `mesh.create_*`
-/// operations).
+/// operations). `mesh.create_fixture` is handled by
+/// [`create_fixture_result`] instead: its result schema differs (no
+/// `dimensions_m`).
 ///
 /// # Errors
 ///
@@ -633,6 +859,30 @@ pub fn set_parent_result(response: &BridgeResponse) -> Result<ParentResult, Cont
 /// typed join schema.
 pub fn join_result(response: &BridgeResponse) -> Result<JoinResult, ContractError> {
     parse_result(response, OP_JOIN)
+}
+
+/// Parses a `mesh.create_fixture` result.
+///
+/// Separate from [`create_result`]: the fixture result carries no
+/// `dimensions_m` (a NaN coordinate makes Blender's bounding box
+/// undefined), so it has its own typed schema.
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response does not match the
+/// typed fixture schema.
+pub fn create_fixture_result(response: &BridgeResponse) -> Result<FixtureResult, ContractError> {
+    parse_result(response, OP_CREATE_FIXTURE)
+}
+
+/// Parses a `mesh.inspect` result (LM-008).
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response does not match the
+/// typed inspect schema.
+pub fn inspect_result(response: &BridgeResponse) -> Result<InspectResult, ContractError> {
+    parse_result(response, OP_MESH_INSPECT)
 }
 
 #[cfg(test)]
@@ -924,5 +1174,240 @@ mod tests {
         assert_eq!(parsed.target_id, "c");
         assert_eq!(parsed.joined_ids, vec!["b".to_string()]);
         assert_eq!(parsed.vertex_count, 16);
+    }
+
+    // -- LM-008: fixtures, inspect and the promotion gate ---------------------
+
+    #[test]
+    fn fixture_kind_tokens_round_trip() {
+        assert_eq!(FixtureKind::OpenPlane.as_str(), "open_plane");
+        assert_eq!(FixtureKind::NonfiniteCube.as_str(), "nonfinite_cube");
+        assert_eq!(
+            "open_plane".parse::<FixtureKind>().unwrap(),
+            FixtureKind::OpenPlane
+        );
+        assert_eq!(
+            "nonfinite_cube".parse::<FixtureKind>().unwrap(),
+            FixtureKind::NonfiniteCube
+        );
+        assert_eq!(
+            "torus".parse::<FixtureKind>().unwrap_err().category(),
+            ErrorCategory::InvalidInput
+        );
+    }
+
+    #[test]
+    fn fixture_and_inspect_builders_validate_locally() {
+        let relative = PathBuf::from("relative.blend");
+        let id = object_id("plane");
+        assert_eq!(
+            create_fixture_request(&relative, FixtureKind::OpenPlane, 1.0, &id)
+                .unwrap_err()
+                .category(),
+            ErrorCategory::InvalidInput
+        );
+        assert_eq!(
+            inspect_request(&relative, &id).unwrap_err().category(),
+            ErrorCategory::InvalidInput
+        );
+
+        let scene = scene();
+        for size in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(create_fixture_request(&scene, FixtureKind::OpenPlane, size, &id).is_err());
+        }
+        let request = create_fixture_request(&scene, FixtureKind::NonfiniteCube, 1.0, &id).unwrap();
+        assert_eq!(request.operation, OP_CREATE_FIXTURE);
+        let payload = request.payload.unwrap();
+        assert_eq!(payload["kind"], "nonfinite_cube");
+        assert_eq!(payload["object_id"], "plane");
+        assert_eq!(payload["size_m"], 1.0);
+        assert_eq!(payload["scene_path"], "/tmp/lm007-unit/scene.blend");
+
+        let request = inspect_request(&scene, &id).unwrap();
+        assert_eq!(request.operation, OP_MESH_INSPECT);
+        let payload = request.payload.unwrap();
+        assert_eq!(payload["object_id"], "plane");
+        assert_eq!(payload["scene_path"], "/tmp/lm007-unit/scene.blend");
+    }
+
+    #[test]
+    fn inspect_and_fixture_results_parse_typed_documents() {
+        // The invalid fixture: null bounds (JSON cannot carry NaN), one
+        // non-finite component, topology still classified.
+        let invalid = response_with(json!({
+            "operation": "mesh.inspect",
+            "scene_path": "/tmp/lm008-unit/scene.blend",
+            "scene_loaded": true,
+            "object_id": "nancube",
+            "measurements": {
+                "bounds_min_m": null,
+                "bounds_max_m": null,
+                "vertex_count": 8,
+                "edge_count": 12,
+                "face_count": 6,
+                "nonfinite_coordinate_count": 1,
+                "boundary_edge_count": 0,
+                "nonmanifold_edge_count": 0,
+                "loose_edge_count": 0,
+                "loose_vertex_count": 0,
+                "connected_component_count": 1
+            },
+            "saved": false
+        }));
+        let parsed = inspect_result(&invalid).unwrap();
+        assert_eq!(parsed.operation, OP_MESH_INSPECT);
+        assert_eq!(parsed.object_id, "nancube");
+        assert!(parsed.scene_loaded);
+        assert!(!parsed.saved, "inspect must never save");
+        assert!(parsed.measurements.bounds_min_m.is_none());
+        assert!(parsed.measurements.bounds_max_m.is_none());
+        assert_eq!(parsed.measurements.nonfinite_coordinate_count, 1);
+        assert_eq!(
+            (
+                parsed.measurements.vertex_count,
+                parsed.measurements.edge_count,
+                parsed.measurements.face_count
+            ),
+            (8, 12, 6)
+        );
+
+        // The closed fixture: bounds parse; derived helpers agree.
+        let closed = response_with(json!({
+            "operation": "mesh.inspect",
+            "scene_path": "/tmp/lm008-unit/scene.blend",
+            "scene_loaded": true,
+            "object_id": "cube",
+            "measurements": {
+                "bounds_min_m": [-0.5, -0.5, -0.5],
+                "bounds_max_m": [0.5, 0.5, 0.5],
+                "vertex_count": 8,
+                "edge_count": 12,
+                "face_count": 6,
+                "nonfinite_coordinate_count": 0,
+                "boundary_edge_count": 0,
+                "nonmanifold_edge_count": 0,
+                "loose_edge_count": 0,
+                "loose_vertex_count": 0,
+                "connected_component_count": 1
+            },
+            "saved": false
+        }));
+        let parsed = inspect_result(&closed).unwrap();
+        assert_eq!(parsed.measurements.bounds_min_m, Some([-0.5, -0.5, -0.5]));
+        assert!(parsed.measurements.is_closed());
+        assert_eq!(parsed.measurements.dimensions_m(), Some([1.0, 1.0, 1.0]));
+
+        let fixture = response_with(json!({
+            "operation": "mesh.create_fixture",
+            "object_id": "plane", "name": "plane", "kind": "open_plane",
+            "vertex_count": 4, "scene_path": "/x", "saved": true
+        }));
+        let parsed = create_fixture_result(&fixture).unwrap();
+        assert_eq!(parsed.operation, OP_CREATE_FIXTURE);
+        assert_eq!(parsed.kind, "open_plane");
+        assert_eq!(parsed.vertex_count, 4);
+        assert!(parsed.saved);
+
+        // Wrong operation echo is rejected by both parsers.
+        let wrong = response_with(json!({
+            "operation": "object.join", "target_id": "c", "joined_ids": [],
+            "vertex_count": 0, "scene_path": "/x", "saved": true
+        }));
+        assert_eq!(
+            inspect_result(&wrong).unwrap_err().category(),
+            ErrorCategory::BackendFailure
+        );
+        assert_eq!(
+            create_fixture_result(&wrong).unwrap_err().category(),
+            ErrorCategory::BackendFailure
+        );
+        // The primitive create parser must not swallow fixture results.
+        assert!(create_result(&fixture).is_err());
+    }
+
+    fn closed_cube_measurements() -> GeometryMeasurements {
+        GeometryMeasurements {
+            bounds_min_m: Some([-0.5, -0.5, -0.5]),
+            bounds_max_m: Some([0.5, 0.5, 0.5]),
+            vertex_count: 8,
+            edge_count: 12,
+            face_count: 6,
+            nonfinite_coordinate_count: 0,
+            boundary_edge_count: 0,
+            nonmanifold_edge_count: 0,
+            loose_edge_count: 0,
+            loose_vertex_count: 0,
+            connected_component_count: 1,
+        }
+    }
+
+    fn invalid_cube_measurements() -> GeometryMeasurements {
+        GeometryMeasurements {
+            bounds_min_m: None,
+            bounds_max_m: None,
+            ..closed_cube_measurements()
+        }
+    }
+
+    #[test]
+    fn promotion_gate_requires_a_staged_revision_and_tracks_promotion() {
+        use libremodeler_core::checks::{
+            CheckKind, CheckPlan, CheckSpec, MeasurementOutcome, evaluate_plan,
+        };
+
+        let root = std::env::temp_dir().join(format!("lm008-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut staged = StagedScene::new(&root, "scene", BlenderConfig::new());
+
+        let bounds_plan =
+            CheckPlan::try_new(vec![CheckSpec::simple(CheckKind::Bounds, true)]).unwrap();
+        let finite_plan =
+            CheckPlan::try_new(vec![CheckSpec::simple(CheckKind::FiniteCoordinates, true)])
+                .unwrap();
+        let passing = evaluate_plan(
+            &bounds_plan,
+            &object_id("cube"),
+            &MeasurementOutcome::Measured(closed_cube_measurements()),
+        );
+        let failing = evaluate_plan(
+            &finite_plan,
+            &object_id("nancube"),
+            &MeasurementOutcome::Measured(invalid_cube_measurements()),
+        );
+
+        // Nothing staged yet: even a passing report has nothing to promote.
+        let error = staged.promote(&passing).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("scene_path"));
+        assert_eq!(staged.promoted_revision(), None);
+
+        // Stage a revision file; the passing report promotes and records
+        // its hash.
+        std::fs::write(staged.scene_path(), b"revision one").unwrap();
+        let outcome = staged.promote(&passing).expect("passing report promotes");
+        let PromotionOutcome::Promoted { revision_hash } = &outcome else {
+            panic!("passing report must promote: {outcome:?}");
+        };
+        assert_eq!(
+            *revision_hash,
+            staged.accepted_revision_hash().unwrap().expect("staged")
+        );
+        assert_eq!(staged.promoted_revision(), Some(revision_hash.as_str()));
+
+        // A failing report is rejected and leaves the promoted state
+        // unchanged (the failed revision is marked unusable by
+        // withholding promotion).
+        let outcome = staged
+            .promote(&failing)
+            .expect("decision is reported, not an error");
+        let PromotionOutcome::Rejected { reasons } = &outcome else {
+            panic!("failing report must reject: {outcome:?}");
+        };
+        assert_eq!(reasons.len(), 1, "one blocking check: {reasons:?}");
+        assert!(reasons[0].contains("finite_coordinates"));
+        assert_eq!(staged.promoted_revision(), Some(revision_hash.as_str()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
