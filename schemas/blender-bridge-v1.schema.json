@@ -1,0 +1,484 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "blender-bridge-v1.schema.json",
+  "title": "LibreModeler Blender bridge protocol v1",
+  "description": "Versioned external contract for the LibreModeler <-> Blender bridge (DESIGN.md 7, 13.2; LM-006 launcher, LM-007 operations). The Python bridge (adapters/blender/lm_bridge.py) is the authoritative runtime validator; this schema documents and pins the same contract so clients can validate requests and responses offline. Units are meters (_m) and radians throughout, in Blender's native right-handed Z-up frame, which is the LibreModeler canonical frame. Object identity is the lm_object_id custom property, addressed by object-id tokens (never display names). Every scene operation takes an absolute staged scene_path; successful mutations save back to it, rejected requests never touch it.",
+  "type": "object",
+  "required": [
+    "protocol_version",
+    "request_id",
+    "operation"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "protocol_version": {
+      "description": "Must be 1; the launcher and the bridge both pin this value.",
+      "const": 1
+    },
+    "request_id": {
+      "description": "Unique request identifier, echoed back by the bridge so responses can never be cross-wired between jobs.",
+      "$ref": "#/$defs/token"
+    },
+    "operation": {
+      "description": "Operation name. The bridge is the authority on which operations it accepts; unknown operations are rejected with a structured invalid_input error.",
+      "enum": [
+        "health",
+        "scene.describe",
+        "mesh.create_cylinder",
+        "mesh.create_cube",
+        "mesh.create_sphere",
+        "object.transform",
+        "object.set_parent",
+        "object.join"
+      ]
+    },
+    "payload": {
+      "description": "Optional plain data; never executed as code (DESIGN.md 13.2). Required (as an object) for every scene operation; omitted or null for health."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.create_cylinder"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadCreateCylinder"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.create_cube"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadCreateCube"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.create_sphere"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadCreateSphere"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "object.transform"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadTransform"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "object.set_parent"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadSetParent"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "object.join"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadJoin"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "scene.describe"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadDescribe"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "token": {
+      "description": "Identifier/operation-name token (mirrors libremodeler_core::id::MAX_ID_LEN and the bridge validation): non-empty, at most 128 characters, no whitespace or control characters.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\s\\u0000-\\u001F\\u007F-\\u009F]+$"
+    },
+    "scenePath": {
+      "description": "Absolute path to the staged native .blend file. The bridge rejects relative paths because job working directories differ from the scene directory.",
+      "type": "string",
+      "minLength": 1
+    },
+    "positiveNumber": {
+      "description": "Finite, strictly positive number (JSON numbers are always finite). Lengths are meters; scale factors are unitless.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "number3": {
+      "description": "Exactly three finite numbers (translation in meters, or Euler rotation in radians).",
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number"
+      }
+    },
+    "transform": {
+      "description": "Canonical-frame transform: XYZ Euler rotation applied X, then Y, then Z; positive uniform scale.",
+      "type": "object",
+      "required": [
+        "translation_m",
+        "rotation_radians",
+        "scale"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "translation_m": {
+          "$ref": "#/$defs/number3"
+        },
+        "rotation_radians": {
+          "$ref": "#/$defs/number3"
+        },
+        "scale": {
+          "$ref": "#/$defs/positiveNumber"
+        }
+      }
+    },
+    "payloadDescribe": {
+      "type": "object",
+      "required": [
+        "scene_path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        }
+      }
+    },
+    "payloadCreateCylinder": {
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id",
+        "radius_m",
+        "height_m",
+        "segments"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
+        },
+        "radius_m": {
+          "$ref": "#/$defs/positiveNumber"
+        },
+        "height_m": {
+          "$ref": "#/$defs/positiveNumber"
+        },
+        "segments": {
+          "description": "Radial vertex count; Blender primitives need at least 3.",
+          "type": "integer",
+          "minimum": 3
+        }
+      }
+    },
+    "payloadCreateCube": {
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id",
+        "size_m"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
+        },
+        "size_m": {
+          "description": "Edge length in meters.",
+          "$ref": "#/$defs/positiveNumber"
+        }
+      }
+    },
+    "payloadCreateSphere": {
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id",
+        "radius_m",
+        "segments",
+        "rings"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
+        },
+        "radius_m": {
+          "$ref": "#/$defs/positiveNumber"
+        },
+        "segments": {
+          "type": "integer",
+          "minimum": 3
+        },
+        "rings": {
+          "description": "UV ring count; at least 2 (the minimal closed sphere).",
+          "type": "integer",
+          "minimum": 2
+        }
+      }
+    },
+    "payloadTransform": {
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id",
+        "translation_m",
+        "rotation_radians",
+        "scale"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
+        },
+        "translation_m": {
+          "$ref": "#/$defs/number3"
+        },
+        "rotation_radians": {
+          "$ref": "#/$defs/number3"
+        },
+        "scale": {
+          "$ref": "#/$defs/positiveNumber"
+        }
+      }
+    },
+    "payloadSetParent": {
+      "type": "object",
+      "required": [
+        "scene_path",
+        "child_id",
+        "parent_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "child_id": {
+          "$ref": "#/$defs/token"
+        },
+        "parent_id": {
+          "$ref": "#/$defs/token"
+        },
+        "keep_world_transform": {
+          "description": "Preserve the child's world transform across the re-parent (defaults to true in the bridge).",
+          "type": "boolean"
+        }
+      }
+    },
+    "payloadJoin": {
+      "type": "object",
+      "required": [
+        "scene_path",
+        "target_id",
+        "source_ids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "target_id": {
+          "$ref": "#/$defs/token"
+        },
+        "source_ids": {
+          "description": "Non-empty list of distinct object ids merged into the target; must not contain the target id.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/token"
+          }
+        }
+      }
+    },
+    "response": {
+      "description": "Response envelope (bridge -> launcher). Validate response documents against this subschema: <this file>#/$defs/response. Exactly one of result (status ok) or error (status error) is present; Blender's own stdout/stderr are diagnostics and never protocol data.",
+      "type": "object",
+      "required": [
+        "protocol_version",
+        "request_id",
+        "status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "protocol_version": {
+          "const": 1
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "error"
+          ]
+        },
+        "result": {
+          "description": "Typed result document; its operation field matches the request.",
+          "type": "object",
+          "required": [
+            "operation"
+          ],
+          "properties": {
+            "operation": {
+              "enum": [
+                "health",
+                "scene.describe",
+                "mesh.create_cylinder",
+                "mesh.create_cube",
+                "mesh.create_sphere",
+                "object.transform",
+                "object.set_parent",
+                "object.join"
+              ]
+            }
+          }
+        },
+        "error": {
+          "type": "object",
+          "required": [
+            "category",
+            "detail"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "category": {
+              "description": "invalid_input marks validated client errors (the scene was never mutated); anything else is a backend failure. The launcher maps invalid_input -> InvalidInput and everything else -> BackendFailure.",
+              "enum": [
+                "invalid_input",
+                "backend_failure"
+              ]
+            },
+            "detail": {
+              "type": "string",
+              "maxLength": 2000,
+              "description": "Human-readable reason; rejection details name the affected field or object id."
+            }
+          }
+        }
+      }
+    }
+  }
+}

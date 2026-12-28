@@ -18,12 +18,16 @@
 //!   background jobs (LM-006): argument-array process management, minimal
 //!   environment, versioned Python bridge, structured result channel
 //!   separate from logs, timeouts with kill-and-reap cleanup.
+//! - [`blender_ops`]: typed request builders, staged native-file lifecycle
+//!   and typed result parsers for the composable mesh operations
+//!   (LM-007; DESIGN.md 7, 8.2).
 //! - [`extensions`]: namespaced extension operation definitions shipped as
 //!   plain data outside core.
 //! - [`contract_tests`]: the shared backend contract suite that every
 //!   adapter must pass.
 
 pub mod blender;
+pub mod blender_ops;
 pub mod contract_tests;
 pub mod extensions;
 pub mod mock;
@@ -32,6 +36,13 @@ pub use blender::{
     BRIDGE_OPERATIONS, BRIDGE_PROTOCOL_VERSION, BRIDGE_SCRIPT, BlenderConfig, BlenderVersion,
     BridgeError, BridgeRequest, BridgeResponse, DiscoveryReport, HealthResult, discover,
     health_result, probe_autoexec_support, probe_version, run_job,
+};
+pub use blender_ops::{
+    BridgeTransform, CreateResult, DescribeResult, JoinResult, OP_CREATE_CUBE, OP_CREATE_CYLINDER,
+    OP_CREATE_SPHERE, OP_JOIN, OP_SCENE_DESCRIBE, OP_SET_PARENT, OP_TRANSFORM, ObjectRecord,
+    ParentResult, StagedScene, TransformResult, create_cube_request, create_cylinder_request,
+    create_result, create_sphere_request, describe_request, describe_result, join_request,
+    join_result, set_parent_request, set_parent_result, transform_request, transform_result,
 };
 pub use extensions::{MOCK_NAMESPACE, widget_probe_definition};
 pub use mock::MockAdapter;

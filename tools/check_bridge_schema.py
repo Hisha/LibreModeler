@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Validate schemas/blender-bridge-v1.schema.json and sample requests.
+
+Checks:
+1. The schema file itself is a valid JSON Schema (draft 2020-12).
+2. A battery of sample protocol-v1 requests behaves as the contract says:
+   well-formed requests validate, contract violations are rejected.
+"""
+import json
+import sys
+from pathlib import Path
+
+import jsonschema
+
+ROOT = Path(__file__).resolve().parent.parent
+SCHEMA_PATH = ROOT / "schemas" / "blender-bridge-v1.schema.json"
+schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+# 1. The schema itself must be a valid schema.
+validator_cls = jsonschema.validators.validator_for(schema)
+validator_cls.check_schema(schema)
+print(f"schema {SCHEMA_PATH.name}: valid {validator_cls.__name__}")
+
+validator = validator_cls(schema)
+
+SCENE = "/tmp/lm007-schema/scene.blend"
+
+
+def req(operation, payload=None, **overrides):
+    request = {"protocol_version": 1, "request_id": "req-1", "operation": operation}
+    if payload is not None:
+        request["payload"] = payload
+    request.update(overrides)
+    return request
+
+
+VALID = [
+    ("health, no payload", req("health")),
+    ("health, empty payload", req("health", {})),
+    ("scene.describe", req("scene.describe", {"scene_path": SCENE})),
+    (
+        "mesh.create_cylinder",
+        req(
+            "mesh.create_cylinder",
+            {
+                "scene_path": SCENE,
+                "object_id": "cyl-1",
+                "radius_m": 0.5,
+                "height_m": 2.0,
+                "segments": 32,
+            },
+        ),
+    ),
+    (
+        "mesh.create_cube",
+        req(
+            "mesh.create_cube",
+            {"scene_path": SCENE, "object_id": "cube-1", "size_m": 1.0},
+        ),
+    ),
+    (
+        "mesh.create_sphere",
+        req(
+            "mesh.create_sphere",
+            {
+                "scene_path": SCENE,
+                "object_id": "sph-1",
+                "radius_m": 0.25,
+                "segments": 16,
+                "rings": 8,
+            },
+        ),
+    ),
+    (
+        "object.transform",
+        req(
+            "object.transform",
+            {
+                "scene_path": SCENE,
+                "object_id": "cyl-1",
+                "translation_m": [1.0, 2.0, 3.0],
+                "rotation_radians": [0.0, 1.5707963267948966, 0.0],
+                "scale": 2.0,
+            },
+        ),
+    ),
+    (
+        "object.set_parent (keep-world default)",
+        req(
+            "object.set_parent",
+            {"scene_path": SCENE, "child_id": "b", "parent_id": "a"},
+        ),
+    ),
+    (
+        "object.set_parent (explicit false)",
+        req(
+            "object.set_parent",
+            {
+                "scene_path": SCENE,
+                "child_id": "b",
+                "parent_id": "a",
+                "keep_world_transform": False,
+            },
+        ),
+    ),
+    (
+        "object.join",
+        req(
+            "object.join",
+            {"scene_path": SCENE, "target_id": "c", "source_ids": ["a", "b"]},
+        ),
+    ),
+    (
+        "minimal sphere (segments=3, rings=2)",
+        req(
+            "mesh.create_sphere",
+            {
+                "scene_path": SCENE,
+                "object_id": "sph-min",
+                "radius_m": 0.1,
+                "segments": 3,
+                "rings": 2,
+            },
+        ),
+    ),
+]
+
+INVALID = [
+    (
+        "protocol_version 2",
+        req("health", protocol_version=2),
+    ),
+    ("unknown operation", req("mesh.extrude")),
+    ("missing request_id", {"protocol_version": 1, "operation": "health"}),
+    (
+        "unknown top-level field",
+        req("health", surprise=1),
+    ),
+    (
+        "unknown payload field",
+        req(
+            "mesh.create_cube",
+            {"scene_path": SCENE, "object_id": "c", "size_m": 1.0, "surprise": True},
+        ),
+    ),
+    (
+        "cylinder segments=2",
+        req(
+            "mesh.create_cylinder",
+            {
+                "scene_path": SCENE,
+                "object_id": "c",
+                "radius_m": 0.5,
+                "height_m": 2.0,
+                "segments": 2,
+            },
+        ),
+    ),
+    (
+        "sphere rings=1",
+        req(
+            "mesh.create_sphere",
+            {
+                "scene_path": SCENE,
+                "object_id": "c",
+                "radius_m": 0.5,
+                "segments": 16,
+                "rings": 1,
+            },
+        ),
+    ),
+    (
+        "zero scale",
+        req(
+            "object.transform",
+            {
+                "scene_path": SCENE,
+                "object_id": "c",
+                "translation_m": [0.0, 0.0, 0.0],
+                "rotation_radians": [0.0, 0.0, 0.0],
+                "scale": 0.0,
+            },
+        ),
+    ),
+    (
+        "negative radius",
+        req(
+            "mesh.create_cylinder",
+            {
+                "scene_path": SCENE,
+                "object_id": "c",
+                "radius_m": -1.0,
+                "height_m": 2.0,
+                "segments": 32,
+            },
+        ),
+    ),
+    (
+        "empty source_ids",
+        req(
+            "object.join",
+            {"scene_path": SCENE, "target_id": "c", "source_ids": []},
+        ),
+    ),
+    (
+        "duplicate source_ids",
+        req(
+            "object.join",
+            {"scene_path": SCENE, "target_id": "c", "source_ids": ["a", "a"]},
+        ),
+    ),
+    (
+        "scene operation without payload",
+        req("scene.describe"),
+    ),
+    (
+        "empty object_id",
+        req(
+            "mesh.create_cube",
+            {"scene_path": SCENE, "object_id": "", "size_m": 1.0},
+        ),
+    ),
+    (
+        "object_id with whitespace",
+        req(
+            "mesh.create_cube",
+            {"scene_path": SCENE, "object_id": "two words", "size_m": 1.0},
+        ),
+    ),
+    (
+        "translation with two components",
+        req(
+            "object.transform",
+            {
+                "scene_path": SCENE,
+                "object_id": "c",
+                "translation_m": [0.0, 1.0],
+                "rotation_radians": [0.0, 0.0, 0.0],
+                "scale": 1.0,
+            },
+        ),
+    ),
+    (
+        "boolean masquerading as number",
+        req(
+            "mesh.create_cube",
+            {"scene_path": SCENE, "object_id": "c", "size_m": True},
+        ),
+    ),
+]
+
+failures = 0
+for label, request in VALID:
+    try:
+        validator.validate(request)
+        print(f"valid   : {label}")
+    except jsonschema.ValidationError as error:
+        failures += 1
+        print(f"FAIL    : {label} rejected: {error.message}")
+
+for label, request in INVALID:
+    try:
+        validator.validate(request)
+        failures += 1
+        print(f"FAIL    : {label} accepted but must be rejected")
+    except jsonschema.ValidationError:
+        print(f"invalid : {label} rejected as required")
+
+# The response subschema must also validate a well-formed ok response and
+# reject a malformed error object. Validate the subschema object directly:
+# in draft 2020-12 a "$ref" sibling does not replace the enclosing schema's
+# keywords, so wrapping the top-level schema would apply request rules too.
+response_validator = validator_cls(schema["$defs"]["response"])
+ok_response = {
+    "protocol_version": 1,
+    "request_id": "req-1",
+    "status": "ok",
+    "result": {"operation": "mesh.create_cube", "object_id": "c", "saved": True},
+}
+error_response = {
+    "protocol_version": 1,
+    "request_id": "req-1",
+    "status": "error",
+    "error": {"category": "invalid_input", "detail": "object_id 'c' already exists"},
+}
+bad_response = {
+    "protocol_version": 1,
+    "request_id": "req-1",
+    "status": "error",
+    "error": {"category": "weird", "detail": "x"},
+}
+for label, response, should_pass in [
+    ("ok response", ok_response, True),
+    ("error response", error_response, True),
+    ("error with unknown category", bad_response, False),
+]:
+    try:
+        response_validator.validate(response)
+        outcome = "accepted"
+        passed = should_pass
+    except jsonschema.ValidationError:
+        outcome = "rejected"
+        passed = not should_pass
+    if not passed:
+        failures += 1
+    print(f"response: {label} {outcome} ({'as required' if passed else 'UNEXPECTED'})")
+
+if failures:
+    print(f"SCHEMA CHECK FAILED: {failures} problem(s)")
+    sys.exit(1)
+print("SCHEMA CHECK PASSED")

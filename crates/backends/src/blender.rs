@@ -40,8 +40,17 @@ pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 /// `SUPPORTED_OPERATIONS` in `adapters/blender/lm_bridge.py` and is
 /// documentation for callers: the bridge itself is the authority on which
 /// operations it accepts, and reports unsupported ones as structured
-/// errors.
-pub const BRIDGE_OPERATIONS: [&str; 1] = ["health"];
+/// errors. `health` is LM-006; the mesh/scene operations are LM-007.
+pub const BRIDGE_OPERATIONS: [&str; 8] = [
+    "health",
+    "scene.describe",
+    "mesh.create_cylinder",
+    "mesh.create_cube",
+    "mesh.create_sphere",
+    "object.transform",
+    "object.set_parent",
+    "object.join",
+];
 
 /// The reviewed Python bridge, embedded at build time from
 /// `adapters/blender/lm_bridge.py` (DESIGN.md 13.2: reviewed adapter code

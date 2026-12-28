@@ -18,9 +18,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use libremodeler_backends::{
-    BRIDGE_PROTOCOL_VERSION, BRIDGE_SCRIPT, BlenderConfig, BridgeRequest, discover, run_job,
+    BRIDGE_PROTOCOL_VERSION, BRIDGE_SCRIPT, BlenderConfig, BridgeRequest, StagedScene,
+    create_cylinder_request, create_result, describe_request, describe_result, discover,
+    join_request, join_result, run_job, set_parent_request, set_parent_result, transform_request,
+    transform_result,
 };
 use libremodeler_core::ErrorCategory;
+use libremodeler_core::id::ObjectId;
+use libremodeler_core::units::{Transform, Vector3};
 
 // ---------------------------------------------------------------------------
 // Test scaffolding
@@ -248,6 +253,67 @@ const HANG_BODY: &str = r#"#!/bin/sh
 __PREAMBLE__
 echo $$ > "$RES.pid"
 while :; do :; done
+"#;
+
+/// LM-007: fake Blender that answers the mesh operations with canned
+/// typed results shaped like the real bridge's responses (it echoes the
+/// requested transform and ids back, so round-trip tests can assert on
+/// them). Unknown operations come back as structured backend failures.
+const OPS_BODY: &str = r#"#!/bin/sh
+__PREAMBLE__
+__PYTHON3__ - "$REQ" "$RES" <<'PYEOF'
+import json, sys
+req = json.load(open(sys.argv[1]))
+op = req["operation"]
+payload = req.get("payload") or {}
+scene = payload.get("scene_path", "/fake/scene.blend")
+object_id = payload.get("object_id", "fake-object")
+if op == "scene.describe":
+    result = {
+        "operation": op, "scene_path": scene, "scene_loaded": True,
+        "object_count": 1,
+        "objects": [{
+            "object_id": "cyl-1", "name": "cyl-1", "type": "MESH",
+            "parent_id": None, "dimensions_m": [1.0, 1.0, 2.0],
+            "transform": {"translation_m": [0.0, 0.0, 0.0],
+                          "rotation_radians": [0.0, 0.0, 0.0],
+                          "scale": 1.0},
+            "vertex_count": 64}],
+        "saved": False,
+    }
+elif op == "mesh.create_cylinder":
+    result = {"operation": op, "object_id": object_id, "name": object_id,
+              "dimensions_m": [1.0, 1.0, 2.0], "vertex_count": 64,
+              "scene_path": scene, "saved": True}
+elif op == "object.transform":
+    result = {"operation": op, "object_id": object_id,
+              "transform": {"translation_m": payload["translation_m"],
+                            "rotation_radians": payload["rotation_radians"],
+                            "scale": payload["scale"]},
+              "scene_path": scene, "saved": True}
+elif op == "object.set_parent":
+    result = {"operation": op, "child_id": payload["child_id"],
+              "parent_id": payload["parent_id"],
+              "keep_world_transform": payload.get("keep_world_transform", True),
+              "scene_path": scene, "saved": True}
+elif op == "object.join":
+    result = {"operation": op, "target_id": payload["target_id"],
+              "joined_ids": payload["source_ids"], "vertex_count": 16,
+              "scene_path": scene, "saved": True}
+else:
+    res = {"protocol_version": req["protocol_version"],
+           "request_id": req["request_id"], "status": "error",
+           "error": {"category": "backend_failure",
+                     "detail": "fake does not implement %s" % op}}
+    with open(sys.argv[2], "w") as fh:
+        json.dump(res, fh)
+    sys.exit(1)
+res = {"protocol_version": req["protocol_version"],
+       "request_id": req["request_id"], "status": "ok", "result": result}
+with open(sys.argv[2], "w") as fh:
+    json.dump(res, fh)
+PYEOF
+exit 0
 "#;
 
 // ---------------------------------------------------------------------------
@@ -541,4 +607,132 @@ fn unparsable_version_output_is_backend_failure() {
     let error = discover(&config, &work).expect_err("version probe must fail");
     assert_eq!(error.category(), ErrorCategory::BackendFailure);
     assert!(error.to_string().contains("could not parse a version"));
+}
+
+// ---------------------------------------------------------------------------
+// LM-007: typed mesh operations through the launcher
+// ---------------------------------------------------------------------------
+
+fn object_id(value: &str) -> ObjectId {
+    ObjectId::new(value).expect("test ids are valid tokens")
+}
+
+#[test]
+fn ops_requests_round_trip_through_launcher_and_parsers() {
+    let test = TestDir::new("ops-roundtrip");
+    let fake = write_fake(test.path(), "blender_ops", OPS_BODY);
+    let config = BlenderConfig::new().with_executable(&fake);
+    let staged = StagedScene::new(test.path(), "scene", config);
+
+    // The staged scene starts unstaged: no revision file yet.
+    assert_eq!(staged.accepted_revision_hash().unwrap(), None);
+
+    // Cylinder creation: validated builder -> launcher -> typed parser.
+    let request = create_cylinder_request(staged.scene_path(), 0.5, 2.0, 32, &object_id("cyl-1"))
+        .expect("valid args");
+    let response = staged.run(&request).expect("fake job must succeed");
+    let created = create_result(&response).expect("typed create result");
+    assert_eq!(created.operation, "mesh.create_cylinder");
+    assert_eq!(created.object_id, "cyl-1");
+    assert_eq!(created.dimensions_m, [1.0, 1.0, 2.0]);
+    assert_eq!(created.vertex_count, 64);
+    assert!(created.saved);
+
+    // Transform: the fake echoes the requested transform back verbatim.
+    let transform = Transform::try_new(
+        Vector3::try_new(1.0, 2.0, 3.0).unwrap(),
+        [0.0, std::f64::consts::FRAC_PI_2, 0.0],
+        2.0,
+    )
+    .unwrap();
+    let request = transform_request(staged.scene_path(), &object_id("cyl-1"), &transform)
+        .expect("valid args");
+    let response = staged.run(&request).expect("fake job must succeed");
+    let parsed = transform_result(&response).expect("typed transform result");
+    assert_eq!(parsed.object_id, "cyl-1");
+    assert_eq!(parsed.transform.translation_m, [1.0, 2.0, 3.0]);
+    assert!((parsed.transform.rotation_radians[1] - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    assert_eq!(parsed.transform.scale, 2.0);
+    assert!(parsed.saved);
+
+    // Parenting and joining.
+    let request = set_parent_request(
+        staged.scene_path(),
+        &object_id("child"),
+        &object_id("parent"),
+        true,
+    )
+    .expect("valid args");
+    let response = staged.run(&request).expect("fake job must succeed");
+    let parsed = set_parent_result(&response).expect("typed parent result");
+    assert_eq!(
+        (parsed.child_id.as_str(), parsed.parent_id.as_str()),
+        ("child", "parent")
+    );
+    assert!(parsed.keep_world_transform);
+
+    let sources = vec![object_id("source")];
+    let request =
+        join_request(staged.scene_path(), &object_id("target"), &sources).expect("valid args");
+    let response = staged.run(&request).expect("fake job must succeed");
+    let parsed = join_result(&response).expect("typed join result");
+    assert_eq!(parsed.target_id, "target");
+    assert_eq!(parsed.joined_ids, vec!["source".to_string()]);
+    assert_eq!(parsed.vertex_count, 16);
+
+    // Describe.
+    let request = describe_request(staged.scene_path()).expect("valid args");
+    let response = staged.run(&request).expect("fake job must succeed");
+    let parsed = describe_result(&response).expect("typed describe result");
+    assert_eq!(parsed.object_count, 1);
+    assert!(parsed.objects[0].has_id(&object_id("cyl-1")));
+    assert!(!parsed.saved);
+
+    // Each run used a distinct job directory inside the staging root, so
+    // per-job diagnostics never overwrite each other.
+    let job_dirs: Vec<_> = std::fs::read_dir(staged.root())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().starts_with("job-"))
+        .collect();
+    assert_eq!(job_dirs.len(), 5, "one job directory per run_job call");
+}
+
+#[test]
+fn staged_scene_rejected_operation_leaves_revision_untouched() {
+    let test = TestDir::new("ops-reject");
+    let fake = write_fake(test.path(), "blender_error", ERROR_BODY);
+    let config = BlenderConfig::new().with_executable(&fake);
+    let staged = StagedScene::new(test.path(), "scene", config);
+
+    // An accepted revision exists.
+    std::fs::write(staged.scene_path(), b"accepted revision").unwrap();
+    let before = staged
+        .accepted_revision_hash()
+        .unwrap()
+        .expect("the scene file exists");
+
+    // The fake reports invalid_input for any payload carrying that
+    // marker, like the real bridge does for rejected arguments.
+    let request = BridgeRequest::new(
+        "mesh.create_cube",
+        Some(serde_json::json!({
+            "scene_path": staged.scene_path().to_string_lossy(),
+            "size_m": 1.0,
+            "object_id": "cube-1",
+            "category": "invalid_input",
+        })),
+    );
+    let error = staged
+        .run(&request)
+        .expect_err("the fake must reject the request");
+    assert_eq!(error.category(), ErrorCategory::InvalidInput);
+
+    // The accepted revision file was not touched by the rejected job.
+    assert_eq!(
+        staged.accepted_revision_hash().unwrap().expect("staged"),
+        before,
+        "a rejected operation must leave the accepted revision unchanged"
+    );
 }

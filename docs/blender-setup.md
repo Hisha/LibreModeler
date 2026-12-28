@@ -68,9 +68,13 @@ Request (launcher → bridge):
 
 - `operation` — the bridge is the authority on which operations it accepts;
   unknown operations are rejected with a structured `invalid_input` error.
-  The current bridge implements exactly `health` (`BRIDGE_OPERATIONS`).
+  The current bridge implements `health` plus the LM-007 scene operations
+  (see [`BRIDGE_OPERATIONS`](../../crates/backends/src/blender.rs) and the
+  payload table below).
 - `payload` — optional plain data. It is never executed as code
-  (DESIGN.md 13.2: no arbitrary model-generated Python).
+  (DESIGN.md 13.2: no arbitrary model-generated Python). Scene operations
+  require it as a JSON object; unknown payload fields are rejected per the
+  versioned schema `schemas/blender-bridge-v1.schema.json`.
 
 Response (bridge → launcher), success:
 
@@ -99,6 +103,38 @@ response document is authoritative; the exit code is corroborating evidence
 and is reported in the error detail when no valid response exists. Note that
 Python exceptions exit **0** by default in Blender — the
 `--python-exit-code 1` flag is therefore mandatory, and every job passes it.
+
+### LM-007 scene operations
+
+The versioned contract for requests and responses is
+`schemas/blender-bridge-v1.schema.json` (JSON Schema draft 2020-12); the
+bridge remains the authoritative runtime validator.
+
+Every scene operation takes `scene_path`: an absolute path to the staged
+native `.blend` file. The job opens that file when it exists and otherwise
+starts from a cleared, deterministic empty scene. A successful mutation is
+saved back to `scene_path` (the accepted revision); a rejected request
+never touches the file because all validation — field presence, types,
+finite positive dimensions, integer segment counts, object-id uniqueness
+and existence, parent cycles, join rules, unknown fields — runs before any
+mutation. Rejection details name the affected field or object id.
+
+Object identity is the `lm_object_id` custom property on each object, which
+survives save and reopen; display names are informational only and are
+never an identity. Units are meters and radians throughout, in Blender's
+native right-handed Z-up frame, which is the LibreModeler canonical frame
+(no axis conversion). Rotations are XYZ Euler (X, then Y, then Z); scale is
+uniform and strictly positive.
+
+| Operation | Payload fields (besides `scene_path`) | Notes |
+|-----------|--------------------------------------|-------|
+| `scene.describe` | — | Read-only: reports every object (id, name, type, parent, world dimensions, world transform, vertex count) and never saves. |
+| `mesh.create_cylinder` | `object_id`, `radius_m`, `height_m`, `segments` (≥ 3) | Exact dimensions `2·radius × 2·radius × height`. |
+| `mesh.create_cube` | `object_id`, `size_m` | `size_m` is the edge length; dimensions `size³`. |
+| `mesh.create_sphere` | `object_id`, `radius_m`, `segments` (≥ 3), `rings` (≥ 2) | UV sphere; bounding box `2·radius` per axis. |
+| `object.transform` | `object_id`, `translation_m[3]`, `rotation_radians[3]`, `scale` | Sets the world transform; the object must exist. |
+| `object.set_parent` | `child_id`, `parent_id`, `keep_world_transform` (default `true`) | With `keep_world_transform`, the child's world transform is preserved across the re-parent. Self-parenting and cycles are rejected. |
+| `object.join` | `target_id`, `source_ids` (non-empty, distinct, without the target) | Mesh objects only; sources are merged into the target and removed. |
 
 ### Argument parsing note
 
@@ -219,12 +255,15 @@ being relied on:
 | Deadline expired (child killed and reaped) | `ResourceExhausted` |
 | Spawn failure; exit without a valid response; malformed or protocol-incompatible response; bridge-reported `backend_failure`; unparsable `--version` output | `BackendFailure` |
 
-## 9. Scope boundaries (LM-006)
+## 9. Scope boundaries (LM-006, LM-007)
 
 - No persistent worker: one bounded process per job (DESIGN.md 3.2).
 - No arbitrary model-generated Python: the bridge is reviewed application
   code embedded in the binary; request payloads are data only.
 - No network service: neither the launcher nor the bridge opens sockets.
-- The full `BackendAdapter` implementation for Blender (operation registry
-  wiring, mesh operations) is LM-007 scope; LM-006 delivers discovery and
-  the bridge only.
+- LM-006 delivers discovery and the bridge; LM-007 adds the composable
+  scene operations above (primitives, transforms, parent/join composition)
+  plus the staged-native-file lifecycle and the versioned protocol schema.
+- LM-007 has no specialized object generators (e.g. no gear or bracket
+  builders) and no `BackendAdapter` registry wiring yet; those remain later
+  assignments.
