@@ -4,11 +4,17 @@
 //! Operations are the composable unit of work: a request names an operation
 //! and carries JSON arguments; a result carries status, output, a structured
 //! error, evidence references and measurements.
+//!
+//! LM-004 extended the shapes additively within contract v1 (optional fields
+//! are omitted when unset, so earlier documents stay canonical):
+//! `OperationRequest.version` pins the operation schema version,
+//! `OperationResult.revision` records the resulting revision and
+//! `Measurement.synthetic` labels synthetic measurements (DESIGN.md 7.2).
 
 use crate::contracts::{CONTRACT_VERSION, check_contract_version};
 use crate::error::ContractError;
 use crate::evidence::EvidenceRef;
-use crate::id::validate_token;
+use crate::id::{RevisionId, validate_token};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -80,6 +86,11 @@ pub struct Measurement {
     pub value: f64,
     /// Unit of the value, e.g. `m^3`. Free-form but must be non-empty.
     pub unit: String,
+    /// Provenance label: `Some(true)` marks the measurement as synthetic
+    /// (e.g. produced by a mock backend). Unset means not labeled. LM-004
+    /// scope boundaries require mock measurements to carry this label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthetic: Option<bool>,
 }
 
 impl Measurement {
@@ -98,6 +109,7 @@ impl Measurement {
             name: name.into(),
             value,
             unit: unit.into(),
+            synthetic: None,
         };
         measurement.validate()?;
         Ok(measurement)
@@ -131,13 +143,19 @@ pub struct OperationRequest {
     pub contract_version: u32,
     /// Operation to execute.
     pub operation: OperationName,
+    /// Operation schema version to validate against. `None` resolves to the
+    /// single registered version of the operation; when a registry holds
+    /// several versions of one operation, requests must pin one explicitly
+    /// (DESIGN.md 7.2 carries `"version"` in the illustrative request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
     /// Operation arguments; must be a JSON object.
     pub arguments: serde_json::Value,
 }
 
 impl OperationRequest {
-    /// Creates a request with the current contract version, validating the
-    /// arguments.
+    /// Creates a request with the current contract version and no pinned
+    /// operation version, validating the arguments.
     ///
     /// # Errors
     ///
@@ -150,6 +168,7 @@ impl OperationRequest {
         let request = Self {
             contract_version: CONTRACT_VERSION,
             operation,
+            version: None,
             arguments,
         };
         request.validate()?;
@@ -185,6 +204,11 @@ pub struct OperationResult {
     /// Result payload; present for successful operations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<serde_json::Value>,
+    /// Revision produced by the operation, or the revision it observed for
+    /// read-only operations. `None` when the operation failed or produced no
+    /// revision (DESIGN.md 7.2: results carry the resulting revision).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<RevisionId>,
     /// Structured failure; only set when `status` is
     /// [`OperationStatus::Failed`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +303,7 @@ mod tests {
         let stale = OperationRequest {
             contract_version: CONTRACT_VERSION + 1,
             operation,
+            version: None,
             arguments: json!({}),
         };
         let err = stale.validate().unwrap_err();
@@ -302,6 +327,7 @@ mod tests {
             operation,
             status: OperationStatus::Failed,
             output: None,
+            revision: None,
             error: None,
             evidence: vec![],
             measurements: vec![],
@@ -346,10 +372,72 @@ mod tests {
             name: "m".into(),
             value: f64::INFINITY,
             unit: "m".into(),
+            synthetic: None,
         };
         assert!(matches!(
             literal.validate(),
             Err(ContractError::NonFiniteNumber { .. })
         ));
+    }
+
+    #[test]
+    fn additive_lm004_fields_round_trip() {
+        // Synthetic measurements carry the provenance label; unset labels are
+        // omitted from the wire form (v1-compatible additive fields).
+        let plain = Measurement::try_new("volume", 1.0, "m^3").unwrap();
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("synthetic").is_none());
+
+        let mut synthetic = plain.clone();
+        synthetic.synthetic = Some(true);
+        let json = serde_json::to_value(&synthetic).unwrap();
+        assert_eq!(json["synthetic"], serde_json::json!(true));
+        let back: Measurement = serde_json::from_value(json).unwrap();
+        assert_eq!(back.synthetic, Some(true));
+
+        // Requests may pin an operation schema version; the field is omitted
+        // when unset.
+        let operation = OperationName::new("mesh.create_cylinder").unwrap();
+        let unpinned = OperationRequest::try_new(operation.clone(), json!({})).unwrap();
+        assert!(unpinned.version.is_none());
+        assert!(
+            serde_json::to_value(&unpinned)
+                .unwrap()
+                .get("version")
+                .is_none()
+        );
+
+        let pinned = OperationRequest {
+            version: Some(2),
+            ..unpinned
+        };
+        let json = serde_json::to_value(&pinned).unwrap();
+        assert_eq!(json["version"], serde_json::json!(2));
+        let back: OperationRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back.version, Some(2));
+        back.validate().unwrap();
+
+        // Results may carry the resulting revision.
+        let mut result = OperationResult {
+            operation,
+            status: OperationStatus::Succeeded,
+            output: None,
+            revision: None,
+            error: None,
+            evidence: vec![],
+            measurements: vec![],
+        };
+        assert!(
+            serde_json::to_value(&result)
+                .unwrap()
+                .get("revision")
+                .is_none()
+        );
+        result.revision = Some(RevisionId::new("rev-000001").unwrap());
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["revision"], serde_json::json!("rev-000001"));
+        let back: OperationResult = serde_json::from_value(json).unwrap();
+        assert_eq!(back.revision.expect("revision").as_str(), "rev-000001");
+        result.validate().unwrap();
     }
 }

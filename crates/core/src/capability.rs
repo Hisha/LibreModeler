@@ -132,6 +132,18 @@ impl BackendDescriptor {
         }
         Ok(())
     }
+
+    /// Returns whether this backend advertises a capability for `operation`.
+    ///
+    /// Used by the operation dispatch layer to reject requests the backend
+    /// does not support with [`ContractError::MissingCapability`] before the
+    /// adapter is invoked (DESIGN.md 8.1).
+    #[must_use]
+    pub fn supports(&self, operation: &OperationName) -> bool {
+        self.capabilities
+            .iter()
+            .any(|capability| &capability.operation == operation)
+    }
 }
 
 #[cfg(test)]
@@ -211,5 +223,19 @@ mod tests {
         };
         let err = stale.validate().unwrap_err();
         assert_eq!(err.category(), ErrorCategory::UnsupportedVersion);
+    }
+
+    #[test]
+    fn descriptor_reports_supported_operations() {
+        let descriptor = BackendDescriptor::try_new(
+            "mock",
+            "Mock backend",
+            "0.1.0",
+            vec![capability("scene.describe")],
+        )
+        .unwrap();
+
+        assert!(descriptor.supports(&OperationName::new("scene.describe").unwrap()));
+        assert!(!descriptor.supports(&OperationName::new("mesh.create_cylinder").unwrap()));
     }
 }

@@ -13,6 +13,11 @@
 //! LM-003 adds portable project storage (manifest, immutable revisions,
 //! atomic writes, locking, migration dispatch and path security) in the
 //! [`storage`] module; see `docs/project-storage.md`.
+//!
+//! LM-004 adds the shared backend contract surface: the [`backend`] module
+//! (adapter trait, lifecycle, health, cancellation and result types) and the
+//! [`registry`] module (typed versioned operation registry). Adapter
+//! implementations live outside core, so core never imports adapter code.
 
 /// Human-readable application name.
 pub const APP_NAME: &str = "LibreModeler";
@@ -29,6 +34,7 @@ pub fn describe() -> String {
     format!("{APP_NAME} {}", version())
 }
 
+pub mod backend;
 pub mod capability;
 pub mod contracts;
 pub mod error;
@@ -36,9 +42,15 @@ pub mod evidence;
 pub mod id;
 pub mod operations;
 pub mod records;
+pub mod registry;
 pub mod storage;
 pub mod units;
 
+pub use backend::{
+    BackendAdapter, CancellationToken, ExecutionContext, ExportRequest, ExportResult, HealthStatus,
+    InspectedObject, InspectionReport, LifecycleState, RenderArtifact, RenderRequest, RenderView,
+    execute_operation,
+};
 pub use capability::{BackendDescriptor, OperationCapability};
 pub use contracts::{CONTRACT_VERSION, check_contract_version};
 pub use error::{ContractError, ErrorCategory};
@@ -51,6 +63,10 @@ pub use operations::{
 };
 pub use records::{
     ActionRecord, ArtifactRecord, ProjectManifest, Reference, Revision, RunRecord, SceneObject,
+};
+pub use registry::{
+    FieldKind, FieldSpec, InputSchema, OperationDefinition, OperationEffect, OperationRegistry,
+    standard_definitions,
 };
 pub use storage::{ProjectStore, StorageError};
 pub use units::{

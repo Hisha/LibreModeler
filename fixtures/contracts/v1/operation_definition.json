@@ -1,0 +1,45 @@
+{
+  "contract_version": 1,
+  "name": "mesh.create_cylinder",
+  "version": 1,
+  "description": "Creates a cylinder mesh object.",
+  "input": {
+    "fields": [
+      {
+        "name": "radius_m",
+        "kind": "number",
+        "required": true,
+        "description": "Cylinder radius in meters.",
+        "enum_values": [],
+        "minimum": 0.0
+      },
+      {
+        "name": "height_m",
+        "kind": "number",
+        "required": true,
+        "description": "Cylinder height in meters.",
+        "enum_values": [],
+        "minimum": 0.0
+      },
+      {
+        "name": "segments",
+        "kind": "integer",
+        "required": true,
+        "description": "Number of radial segments.",
+        "enum_values": [],
+        "minimum": 3.0
+      },
+      {
+        "name": "object_id",
+        "kind": "string",
+        "required": true,
+        "description": "Stable identifier for the created object.",
+        "enum_values": []
+      }
+    ]
+  },
+  "effects": [
+    "mutates_scene"
+  ],
+  "idempotent": false
+}

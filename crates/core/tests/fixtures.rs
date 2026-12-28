@@ -11,8 +11,9 @@
 
 use libremodeler_core::{
     ActionRecord, ArtifactRecord, BackendDescriptor, ContractError, ErrorCategory, EvidenceKind,
-    EvidenceRef, ObjectId, OperationName, OperationRequest, OperationResult, ProjectId,
-    ProjectManifest, Reference, Revision, RunRecord, SceneObject, Transform, Vector3,
+    EvidenceRef, ExportResult, InspectionReport, ObjectId, OperationDefinition, OperationName,
+    OperationRequest, OperationResult, ProjectId, ProjectManifest, Reference, RenderArtifact,
+    Revision, RunRecord, SceneObject, Transform, Vector3,
 };
 use serde_json::{Value, json};
 
@@ -154,6 +155,61 @@ fn operation_and_supporting_fixtures_round_trip() {
 
     let error: ContractError = round_trip("contract_error.json", |_| Ok(()));
     assert_eq!(error.category(), ErrorCategory::UnsupportedVersion);
+}
+
+#[test]
+fn lm004_backend_contract_fixtures_round_trip() {
+    // LM-004 adds the registry and backend contract shapes; each needs a
+    // normative fixture (docs/contract-compatibility.md section 3).
+    let definition = round_trip("operation_definition.json", |v: &OperationDefinition| {
+        v.validate()
+    });
+    assert_eq!(definition.name.as_str(), "mesh.create_cylinder");
+    assert_eq!(definition.version, 1);
+    assert_eq!(definition.input.fields.len(), 4);
+
+    let artifact = round_trip("render_artifact.json", |v: &RenderArtifact| v.validate());
+    assert_eq!(artifact.view, libremodeler_core::RenderView::Perspective);
+    assert_eq!(artifact.revision_id.as_str(), "rev-000002");
+    assert!(artifact.synthetic, "mock renders are labeled synthetic");
+
+    let report = round_trip("inspection_report.json", |v: &InspectionReport| {
+        v.validate()
+    });
+    assert_eq!(report.objects.len(), 1);
+    assert_eq!(report.objects[0].object_id.as_str(), "obj-cylinder-hub");
+    assert!(report.synthetic);
+    assert_eq!(
+        report.measurements[0].synthetic,
+        Some(true),
+        "mock measurements carry the synthetic label"
+    );
+
+    let export = round_trip("export_result.json", |v: &ExportResult| v.validate());
+    assert_eq!(export.format, "stl");
+    assert_eq!(export.conversion_warnings.len(), 1);
+    assert!(export.synthetic);
+
+    // Additive LM-004 fields on the existing result shape: the resulting
+    // revision and the synthetic measurement label round-trip, and unset
+    // optional fields stay omitted (earlier fixtures remain canonical).
+    let result = round_trip(
+        "operation_result_with_revision.json",
+        |v: &OperationResult| v.validate(),
+    );
+    assert_eq!(
+        result
+            .revision
+            .expect("fixture carries a revision")
+            .as_str(),
+        "rev-000002"
+    );
+    assert_eq!(result.measurements[0].synthetic, Some(true));
+    let succeeded = round_trip("operation_result_succeeded.json", |v: &OperationResult| {
+        v.validate()
+    });
+    assert!(succeeded.revision.is_none());
+    assert!(succeeded.measurements[0].synthetic.is_none());
 }
 
 #[test]

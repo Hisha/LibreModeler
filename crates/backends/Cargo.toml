@@ -1,0 +1,11 @@
+[package]
+name = "libremodeler-backends"
+description = "Backend adapter implementations for LibreModeler: deterministic mock adapter, namespaced extension definitions and the shared backend contract test suite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+libremodeler-core = { workspace = true }
+serde_json = { workspace = true }

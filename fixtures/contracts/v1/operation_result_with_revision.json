@@ -1,0 +1,17 @@
+{
+  "operation": "mesh.create_cylinder",
+  "status": "succeeded",
+  "output": {
+    "object_id": "obj-cylinder-hub"
+  },
+  "revision": "rev-000002",
+  "evidence": [],
+  "measurements": [
+    {
+      "name": "volume",
+      "value": 0.0021,
+      "unit": "m^3",
+      "synthetic": true
+    }
+  ]
+}

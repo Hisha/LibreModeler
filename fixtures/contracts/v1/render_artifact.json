@@ -1,0 +1,10 @@
+{
+  "contract_version": 1,
+  "path": "evidence/run-000001/preview.png",
+  "view": "perspective",
+  "width_px": 640,
+  "height_px": 480,
+  "revision_id": "rev-000002",
+  "renderer": "mock 0.1.0",
+  "synthetic": true
+}

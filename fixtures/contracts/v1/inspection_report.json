@@ -1,0 +1,32 @@
+{
+  "contract_version": 1,
+  "revision_id": "rev-000002",
+  "objects": [
+    {
+      "object_id": "obj-cylinder-hub",
+      "name": "hub",
+      "transform": {
+        "translation": {
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        },
+        "rotation_radians": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": 1.0
+      }
+    }
+  ],
+  "measurements": [
+    {
+      "name": "object_count",
+      "value": 1.0,
+      "unit": "count",
+      "synthetic": true
+    }
+  ],
+  "synthetic": true
+}

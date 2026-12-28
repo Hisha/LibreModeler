@@ -1,0 +1,9 @@
+{
+  "contract_version": 1,
+  "path": "exports/scene.stl",
+  "format": "stl",
+  "conversion_warnings": [
+    "STL is tessellated; smooth shading is not preserved."
+  ],
+  "synthetic": true
+}
