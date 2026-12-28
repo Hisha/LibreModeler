@@ -1,6 +1,6 @@
 # LM-007 — Progress
 
-**Status**  In progress
+**Status**  Complete
 
 ## Plan
 
@@ -53,7 +53,7 @@ LM-006 left the bridge speaking protocol v1 with a single `health` operation and
 | A003 | Acceptance criteria | Invalid operations leave the accepted revision hash unchanged | Real-Blender test | Test passes; `hash_file` before == after | Five rejection cases each assert `accepted_revision_hash()` equals the pre-rejection hash and the error names the affected id/field | `07-real-blender.log`, `03-test.log` | VERIFIED |
 | D001 | Verification | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `python3 tools/verify_assignment_pack.py` pass | CLI | exit 0 each | All four exit 0 (all with `timeout --kill-after=5s`); additionally `tools/check_bridge_schema.py` passes (schema + 30 contract cases) | `00-verify-pack.log`, `04-fmt.log`, `05-clippy.log`, `03-test.log`, `09-schema-check.log` | VERIFIED |
 | D002 | Deliverable | Evidence saved under `assignments/LM-007/evidence/` | Inspection | Logs/reports/artifacts present (git-ignored; commands + results recorded here) | `00`–`09` present: pack verify, environment, build, full workspace test (197 passed), fmt, clippy, artifact sha256s, real-Blender `--nocapture` log, stress runs, schema check | `assignments/LM-007/evidence/` | VERIFIED |
-| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main`; CI checked | _pending_ | | Pending |
+| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main`; CI checked | Implementation commit `d03c8d508f78b368f99c62f6315e053a1dc0468c` pushed to `origin/main`; CI run `52393111108` completed **success** on that SHA (only the known non-blocking Node.js 20 deprecation annotation for `actions/checkout@v4`); this progress-only commit closes the register | `gh run view 52393111108`, git log | VERIFIED |
 
 ## Work completed
 
@@ -76,6 +76,8 @@ All commands run with `timeout --kill-after=5s`; all exit 0; logs under `assignm
 - `cargo test -p libremodeler-backends --test blender_ops_real --test blender_real -- --nocapture` → `07-real-blender.log`: LM-007 lifecycle passes in 21.8 s against Blender 5.3.0 (`/usr/local/bin/blender`, build 2026-11-10); LM-006 discovery/unsupported-op tests still green and now report all 8 capabilities.
 - Stress: the same real-Blender suites re-run twice more → `08-stress.log`: both runs identical and green (3 consecutive full-lifecycle runs total, 21.8 s each).
 - `python3 tools/check_bridge_schema.py` → `09-schema-check.log`: schema is a valid Draft2020-12 schema; all 30 contract cases behave as specified.
+
+CI (remote verification of the pushed implementation commit): `gh run watch 52393111108 --exit-status` on commit `d03c8d508f78b368f99c62f6315e053a1dc0468c` → `status: completed`, `conclusion: success` (`gh run view`). The run emits only the pre-existing non-blocking Node.js 20 deprecation annotation for `actions/checkout@v4` (infrastructure follow-up, not an assignment defect). CI has no Blender, so the real-Blender suites skip there; their acceptance evidence is the local `07`/`08` logs above.
 
 ## Decisions and limitations
 
