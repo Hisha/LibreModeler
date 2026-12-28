@@ -72,6 +72,26 @@ fn project_record_fixtures_round_trip() {
             .as_str(),
         "rev-000001"
     );
+    assert!(revision.backend_version.is_none());
+    assert!(revision.artifacts.is_empty());
+
+    // Additive v1 fixture: backend version and owned artifacts round-trip.
+    let rich = round_trip("revision_with_artifacts.json", |v: &Revision| v.validate());
+    assert_eq!(rich.revision_id.as_str(), "rev-000003");
+    assert_eq!(
+        rich.parent_revision.expect("fixture has a parent").as_str(),
+        "rev-000002"
+    );
+    assert_eq!(rich.backend_version.as_deref(), Some("blender-4.2"));
+    assert_eq!(rich.artifacts.len(), 2);
+    assert_eq!(
+        rich.artifacts[0].sha256.as_deref(),
+        Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    );
+    assert_eq!(rich.artifacts[1].sha256, None);
+    for artifact in &rich.artifacts {
+        assert_eq!(artifact.revision_id, rich.revision_id);
+    }
 
     let run = round_trip("run_record.json", |v: &RunRecord| v.validate());
     assert_eq!(run.run_id.as_str(), "run-000001");

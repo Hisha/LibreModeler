@@ -1,0 +1,24 @@
+{
+  "contract_version": 1,
+  "revision_id": "rev-000003",
+  "project_id": "demo-project",
+  "parent_revision": "rev-000002",
+  "backend_version": "blender-4.2",
+  "artifacts": [
+    {
+      "contract_version": 1,
+      "artifact_id": "art-000003",
+      "revision_id": "rev-000003",
+      "kind": "mesh",
+      "path": "revisions/rev-000003/bracket.blend",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "contract_version": 1,
+      "artifact_id": "art-000004",
+      "revision_id": "rev-000003",
+      "kind": "render",
+      "path": "exports/rev-000003/preview.png"
+    }
+  ]
+}

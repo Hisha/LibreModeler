@@ -76,6 +76,13 @@ pub struct Revision {
     /// Parent revision, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_revision: Option<RevisionId>,
+    /// Backend (adapter) version that produced this revision, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_version: Option<String>,
+    /// Artifacts produced by this revision. Each artifact is owned by this
+    /// revision via `revision_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ArtifactRecord>,
 }
 
 impl Revision {
@@ -90,11 +97,31 @@ impl Revision {
         project_id: ProjectId,
         parent_revision: Option<RevisionId>,
     ) -> Result<Self, ContractError> {
+        Self::try_new_with_artifacts(revision_id, project_id, parent_revision, None, Vec::new())
+    }
+
+    /// Creates a revision record with backend version and artifacts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::InvalidField`] when `parent_revision` equals
+    /// `revision_id`, or when any artifact is invalid: not owned by this
+    /// revision, carrying an unknown contract version, having an invalid
+    /// path/checksum, or duplicating another artifact id.
+    pub fn try_new_with_artifacts(
+        revision_id: RevisionId,
+        project_id: ProjectId,
+        parent_revision: Option<RevisionId>,
+        backend_version: Option<String>,
+        artifacts: Vec<ArtifactRecord>,
+    ) -> Result<Self, ContractError> {
         let revision = Self {
             contract_version: CONTRACT_VERSION,
             revision_id,
             project_id,
             parent_revision,
+            backend_version,
+            artifacts,
         };
         revision.validate()?;
         Ok(revision)
@@ -105,7 +132,8 @@ impl Revision {
     /// # Errors
     ///
     /// Returns [`ContractError::UnsupportedVersion`] or
-    /// [`ContractError::InvalidField`] for invalid fields.
+    /// [`ContractError::InvalidField`] for invalid fields, including invalid
+    /// or misowned artifact records.
     pub fn validate(&self) -> Result<(), ContractError> {
         check_contract_version("revision", self.contract_version)?;
         if self.parent_revision.as_ref() == Some(&self.revision_id) {
@@ -113,6 +141,23 @@ impl Revision {
                 "parent_revision",
                 "must not be the revision itself",
             ));
+        }
+        let mut seen: Vec<&crate::id::ArtifactId> = Vec::with_capacity(self.artifacts.len());
+        for artifact in &self.artifacts {
+            artifact.validate()?;
+            if artifact.revision_id != self.revision_id {
+                return Err(ContractError::invalid_field(
+                    "artifacts",
+                    "artifact revision_id must match the owning revision",
+                ));
+            }
+            if seen.contains(&&artifact.artifact_id) {
+                return Err(ContractError::invalid_field(
+                    "artifacts",
+                    "duplicate artifact id",
+                ));
+            }
+            seen.push(&artifact.artifact_id);
         }
         Ok(())
     }
@@ -331,6 +376,10 @@ pub struct ArtifactRecord {
     pub kind: String,
     /// Project-relative path to the artifact file.
     pub path: String,
+    /// Optional SHA-256 checksum (64 lowercase hex characters) of the file
+    /// contents, recorded so external edits can be detected (DESIGN.md 11.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 impl ArtifactRecord {
@@ -346,12 +395,30 @@ impl ArtifactRecord {
         kind: impl Into<String>,
         path: impl Into<String>,
     ) -> Result<Self, ContractError> {
+        Self::try_new_with_hash(artifact_id, revision_id, kind, path, None)
+    }
+
+    /// Creates an artifact record with a recorded SHA-256 checksum.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::InvalidField`] for an empty `kind`, an
+    /// invalid `path`, or a `sha256` that is not 64 lowercase hexadecimal
+    /// characters.
+    pub fn try_new_with_hash(
+        artifact_id: ArtifactId,
+        revision_id: RevisionId,
+        kind: impl Into<String>,
+        path: impl Into<String>,
+        sha256: Option<String>,
+    ) -> Result<Self, ContractError> {
         let record = Self {
             contract_version: CONTRACT_VERSION,
             artifact_id,
             revision_id,
             kind: kind.into(),
             path: path.into(),
+            sha256,
         };
         record.validate()?;
         Ok(record)
@@ -368,7 +435,11 @@ impl ArtifactRecord {
         if self.kind.is_empty() {
             return Err(ContractError::invalid_field("kind", "must not be empty"));
         }
-        validate_relative_path(&self.path)
+        validate_relative_path(&self.path)?;
+        if let Some(checksum) = &self.sha256 {
+            crate::evidence::validate_sha256(checksum)?;
+        }
+        Ok(())
     }
 }
 
@@ -588,11 +659,102 @@ mod tests {
             revision_id: id.clone(),
             project_id: project(),
             parent_revision: Some(id),
+            backend_version: None,
+            artifacts: Vec::new(),
         };
         assert!(matches!(
             bad.validate(),
             Err(ContractError::InvalidField { field, .. }) if field == "parent_revision"
         ));
+    }
+
+    #[test]
+    fn revision_validates_artifact_ownership_and_uniqueness() {
+        // Artifact owned by a different revision is rejected.
+        let foreign = ArtifactRecord::try_new(
+            ArtifactId::new("art-other").unwrap(),
+            RevisionId::new("rev-other").unwrap(),
+            "mesh",
+            "revisions/rev-other/x.blend",
+        )
+        .unwrap();
+        let bad =
+            Revision::try_new_with_artifacts(revision(), project(), None, None, vec![foreign]);
+        assert!(matches!(
+            bad.unwrap_err(),
+            ContractError::InvalidField { field, .. } if field == "artifacts"
+        ));
+
+        // Duplicate artifact ids are rejected.
+        let first = artifact_record();
+        let duplicate = ArtifactRecord::try_new(
+            first.artifact_id.clone(),
+            revision(),
+            "render",
+            "exports/rev-1/preview.png",
+        )
+        .unwrap();
+        let bad = Revision::try_new_with_artifacts(
+            revision(),
+            project(),
+            None,
+            None,
+            vec![first, duplicate],
+        );
+        assert!(matches!(
+            bad.unwrap_err(),
+            ContractError::InvalidField { field, .. } if field == "artifacts"
+        ));
+    }
+
+    #[test]
+    fn artifact_rejects_malformed_sha256() {
+        let err = ArtifactRecord::try_new_with_hash(
+            artifact(),
+            revision(),
+            "mesh",
+            "revisions/rev-1/bracket.blend",
+            Some("not-a-checksum".into()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ContractError::InvalidField { ref field, .. } if field == "sha256"),
+            "unexpected error: {err:?}"
+        );
+
+        // A valid lowercase checksum is accepted and round-trips.
+        let record = ArtifactRecord::try_new_with_hash(
+            artifact(),
+            revision(),
+            "mesh",
+            "revisions/rev-1/bracket.blend",
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into()),
+        )
+        .unwrap();
+        let json = serde_json::to_value(&record).unwrap();
+        let back: ArtifactRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back, record);
+    }
+
+    #[test]
+    fn optional_record_fields_omit_on_the_wire_when_unset() {
+        // Revision without backend version/artifacts omits both keys.
+        let json = serde_json::to_value(revision_record()).unwrap();
+        assert!(json.get("backend_version").is_none());
+        assert!(json.get("artifacts").is_none());
+
+        // Artifact without a checksum omits the key.
+        let json = serde_json::to_value(artifact_record()).unwrap();
+        assert!(json.get("sha256").is_none());
+
+        // Old wire forms without the new fields still deserialize.
+        let legacy: Revision = serde_json::from_str(
+            r#"{"contract_version":1,"revision_id":"rev-1","project_id":"demo-project"}"#,
+        )
+        .unwrap();
+        legacy.validate().unwrap();
+        assert_eq!(legacy.backend_version, None);
+        assert!(legacy.artifacts.is_empty());
     }
 
     #[test]

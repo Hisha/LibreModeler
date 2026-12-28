@@ -9,6 +9,10 @@
 //! conventions, operation requests/results, capability descriptors, structured
 //! errors, evidence references and ownership-bearing project records.
 //! Compatibility rules live in `docs/contract-compatibility.md`.
+//!
+//! LM-003 adds portable project storage (manifest, immutable revisions,
+//! atomic writes, locking, migration dispatch and path security) in the
+//! [`storage`] module; see `docs/project-storage.md`.
 
 /// Human-readable application name.
 pub const APP_NAME: &str = "LibreModeler";
@@ -32,6 +36,7 @@ pub mod evidence;
 pub mod id;
 pub mod operations;
 pub mod records;
+pub mod storage;
 pub mod units;
 
 pub use capability::{BackendDescriptor, OperationCapability};
@@ -47,6 +52,7 @@ pub use operations::{
 pub use records::{
     ActionRecord, ArtifactRecord, ProjectManifest, Reference, Revision, RunRecord, SceneObject,
 };
+pub use storage::{ProjectStore, StorageError};
 pub use units::{
     Axis, COORDINATE_HANDINESS, COORDINATE_UP_AXIS, Handedness, MILLIMETERS_PER_METER, Transform,
     Vector3, degrees_to_radians, meters_to_millimeters, millimeters_to_meters, radians_to_degrees,
