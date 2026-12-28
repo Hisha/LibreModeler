@@ -35,7 +35,7 @@
 | A003 | Acceptance criteria | Revision records retain parent IDs and hashes across reopen | Integration tests | After reopen, revisions() returns records with parent IDs and artifact sha256 hashes intact | `revisions_retain_parent_ids_and_hashes_across_reopen`: rev-2 keeps parent rev-1, rev-1 keeps backend version + artifact sha256 after reopen; `validate()` passes, tampering → `HashMismatch`, deletion → `NotFound`; file-name/id mismatch → `CorruptManifest` | `03-test.log` | VERIFIED |
 | D001 | Verification | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass | CLI | exit 0 each | fmt exit 0; clippy exit 0 (no warnings); test exit 0 — 76 tests pass (50 core unit + 5 CLI + 8 fixture integration + 13 storage integration); build exit 0 | `02-build.log`, `03-test.log`, `04-fmt.log`, `05-clippy.log` | VERIFIED |
 | D002 | Deliverable | Evidence saved under `assignments/LM-003/evidence/` | Inspection | Logs, environment, hashes | 00-verify-pack.log, 01-environment.txt, 02-build.log, 03-test.log, 04-fmt.log, 05-clippy.log, 06-artifact-hashes.txt (all exit 0); evidence dir is git-ignored except `.gitkeep`, reproduction commands recorded below | this directory | VERIFIED |
-| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main` (authorized) | This file updated; commits created on `main` and pushed to `origin/main` (authorized) | git log | VERIFIED |
+| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Updated file; commits on `main` pushed to `origin/main` (authorized) | This file updated; commit `9e2f46a` created on `main` and pushed to `origin/main` (authorized); CI run `52344999972` passed on GitHub Actions (Ubuntu) | git log, `gh run view` | VERIFIED |
 
 ## Work completed
 
@@ -59,6 +59,8 @@ All commands run from the repo root on 2026-12-28 (Ubuntu 26.04.1, Rust/Cargo 1.
 | `timeout --kill-after=5s 300s cargo clippy --workspace --all-targets -- -D warnings` | exit 0, no warnings |
 
 Reproduction: the evidence logs contain the exact commands. Fixture and lockfile hashes are in `06-artifact-hashes.txt`. Evidence is excluded from Git by `.gitignore` (`assignments/*/evidence/*`); the files above are the record.
+
+CI evidence (GitHub Actions, after push): run `52344999972` on `main` (commit `9e2f46a`) — "Rust checks (Ubuntu)" job succeeded in 24s. CI emits the same non-blocking `actions/checkout@v4` Node.js 20 deprecation annotation as prior runs; tracked as infrastructure follow-up, not an LM-003 defect.
 
 Notes recorded during verification:
 
