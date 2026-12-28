@@ -1,0 +1,19 @@
+{
+  "backend_id": "blender",
+  "display_name": "Blender",
+  "backend_version": "4.2",
+  "capabilities": [
+    {
+      "operation": "mesh.extrude_face",
+      "contract_version": 1,
+      "description": "Extrudes a selected face along its normal",
+      "idempotent": false
+    },
+    {
+      "operation": "scene.describe",
+      "contract_version": 1,
+      "description": "Describes the current scene",
+      "idempotent": true
+    }
+  ]
+}

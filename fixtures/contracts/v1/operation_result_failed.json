@@ -1,0 +1,11 @@
+{
+  "operation": "mesh.boolean_union",
+  "status": "failed",
+  "error": {
+    "category": "backend_failure",
+    "backend": "blender",
+    "detail": "boolean union produced an empty mesh"
+  },
+  "evidence": [],
+  "measurements": []
+}

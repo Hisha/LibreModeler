@@ -1,0 +1,9 @@
+{
+  "contract_version": 1,
+  "operation": "mesh.extrude_face",
+  "arguments": {
+    "object_id": "obj-bracket-body",
+    "face_index": 3,
+    "distance_m": 0.015
+  }
+}

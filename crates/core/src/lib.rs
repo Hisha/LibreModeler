@@ -4,8 +4,11 @@
 //! shared by every interface (CLI, TUI, GUI) and backend adapter. Core code
 //! must not depend on UI or Blender implementation code.
 //!
-//! LM-001 establishes the workspace foundation only; domain types and
-//! versioned contracts are introduced with LM-002.
+//! LM-002 introduces the shared domain types and versioned contracts used by
+//! core, providers and backends: typed identifiers, units and coordinate
+//! conventions, operation requests/results, capability descriptors, structured
+//! errors, evidence references and ownership-bearing project records.
+//! Compatibility rules live in `docs/contract-compatibility.md`.
 
 /// Human-readable application name.
 pub const APP_NAME: &str = "LibreModeler";
@@ -22,9 +25,37 @@ pub fn describe() -> String {
     format!("{APP_NAME} {}", version())
 }
 
+pub mod capability;
+pub mod contracts;
+pub mod error;
+pub mod evidence;
+pub mod id;
+pub mod operations;
+pub mod records;
+pub mod units;
+
+pub use capability::{BackendDescriptor, OperationCapability};
+pub use contracts::{CONTRACT_VERSION, check_contract_version};
+pub use error::{ContractError, ErrorCategory};
+pub use evidence::{EvidenceKind, EvidenceRef};
+pub use id::{
+    ActionId, ArtifactId, MAX_ID_LEN, ObjectId, ProjectId, ReferenceId, RevisionId, RunId,
+};
+pub use operations::{
+    Measurement, OperationName, OperationRequest, OperationResult, OperationStatus,
+};
+pub use records::{
+    ActionRecord, ArtifactRecord, ProjectManifest, Reference, Revision, RunRecord, SceneObject,
+};
+pub use units::{
+    Axis, COORDINATE_HANDINESS, COORDINATE_UP_AXIS, Handedness, MILLIMETERS_PER_METER, Transform,
+    Vector3, degrees_to_radians, meters_to_millimeters, millimeters_to_meters, radians_to_degrees,
+    validate_finite,
+};
+
 #[cfg(test)]
 mod tests {
-    use super::{APP_NAME, describe, version};
+    use super::*;
 
     #[test]
     fn app_name_is_stable() {
@@ -39,5 +70,17 @@ mod tests {
     #[test]
     fn describe_combines_name_and_version() {
         assert_eq!(describe(), format!("{APP_NAME} {}", version()));
+    }
+
+    #[test]
+    fn re_exports_resolve() {
+        // Compile-time check that the public re-exports are wired up.
+        let manifest =
+            ProjectManifest::try_new(ProjectId::new("smoke").unwrap(), "Smoke project").unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(manifest.contract_version, CONTRACT_VERSION);
+
+        let err = Vector3::try_new(f64::NAN, 0.0, 0.0).unwrap_err();
+        assert_eq!(err.category(), ErrorCategory::InvalidInput);
     }
 }

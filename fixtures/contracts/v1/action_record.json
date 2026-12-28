@@ -1,0 +1,8 @@
+{
+  "contract_version": 1,
+  "action_id": "act-000001",
+  "run_id": "run-000001",
+  "project_id": "demo-project",
+  "operation": "mesh.extrude_face",
+  "status": "succeeded"
+}

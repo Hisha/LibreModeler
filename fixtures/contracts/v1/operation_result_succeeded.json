@@ -1,0 +1,23 @@
+{
+  "operation": "mesh.extrude_face",
+  "status": "succeeded",
+  "output": {
+    "vertices": 128,
+    "faces": 64
+  },
+  "evidence": [
+    {
+      "kind": "image",
+      "path": "evidence/run-000001/extrude-preview.png",
+      "sha256": "a3f5c9e1b7d20486f1c3e5a7b9d2f4c6e8a1b3c5d7e9f2a4b6c8d1e3f5a7b9c0",
+      "description": "Rendered preview of the extruded face"
+    }
+  ],
+  "measurements": [
+    {
+      "name": "volume",
+      "value": 0.0021,
+      "unit": "m^3"
+    }
+  ]
+}

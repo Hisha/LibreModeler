@@ -1,0 +1,11 @@
+{
+  "contract_version": 1,
+  "object_id": "obj-bracket-body",
+  "project_id": "demo-project",
+  "name": "Bracket body",
+  "transform": {
+    "translation": { "x": 0.0, "y": 0.0, "z": 0.015 },
+    "rotation_radians": [0.0, 0.0, 0.7853981633974483],
+    "scale": 1.0
+  }
+}
