@@ -1,0 +1,12 @@
+{
+  "contract_version": 1,
+  "run_id": "run-000001",
+  "state": "evaluating",
+  "budget": {
+    "max_actions": 8,
+    "max_runtime_secs": 120
+  },
+  "actions_executed": 3,
+  "current_revision": "rev-000002",
+  "last_event_seq": 9
+}

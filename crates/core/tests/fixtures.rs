@@ -13,7 +13,7 @@ use libremodeler_core::{
     ActionRecord, ArtifactRecord, BackendDescriptor, ContractError, ErrorCategory, EvidenceKind,
     EvidenceRef, ExportResult, InspectionReport, ObjectId, OperationDefinition, OperationName,
     OperationRequest, OperationResult, ProjectId, ProjectManifest, Reference, RenderArtifact,
-    Revision, RunRecord, SceneObject, Transform, Vector3,
+    Revision, RunEvent, RunRecord, RunState, RunStateRecord, SceneObject, Transform, Vector3,
 };
 use serde_json::{Value, json};
 
@@ -210,6 +210,80 @@ fn lm004_backend_contract_fixtures_round_trip() {
     });
     assert!(succeeded.revision.is_none());
     assert!(succeeded.measurements[0].synthetic.is_none());
+}
+
+#[test]
+fn lm005_run_fixtures_round_trip() {
+    // LM-005 adds the run event and run state shapes; each needs a normative
+    // fixture (docs/contract-compatibility.md section 3).
+    let event = round_trip("run_event.json", |v: &RunEvent| v.validate());
+    assert_eq!(event.run_id.as_str(), "run-000001");
+    assert_eq!(event.seq, 1);
+    assert!(
+        event.at.is_none(),
+        "the deterministic engine leaves 'at' unset"
+    );
+    assert_eq!(
+        event.kind,
+        libremodeler_core::RunEventKind::StateChanged {
+            from: RunState::Prepared,
+            to: RunState::Planning,
+        }
+    );
+
+    let failed = round_trip("run_event_action_finished.json", |v: &RunEvent| {
+        v.validate()
+    });
+    assert_eq!(failed.seq, 4);
+    match &failed.kind {
+        libremodeler_core::RunEventKind::ActionFinished {
+            action_id,
+            status,
+            error,
+        } => {
+            assert_eq!(action_id.as_str(), "act-000001");
+            assert_eq!(*status, libremodeler_core::OperationStatus::Failed);
+            assert!(
+                matches!(
+                    error,
+                    Some(ContractError::BackendFailure { backend, .. }) if backend == "mock"
+                ),
+                "unexpected error: {error:?}"
+            );
+        }
+        other => panic!("unexpected kind: {other:?}"),
+    }
+
+    let state = round_trip("run_state.json", |v: &RunStateRecord| v.validate());
+    assert_eq!(state.state, RunState::Evaluating);
+    assert_eq!(state.actions_executed, 3);
+    assert_eq!(
+        state
+            .current_revision
+            .expect("fixture carries a revision")
+            .as_str(),
+        "rev-000002"
+    );
+    assert_eq!(state.last_event_seq, 9);
+    assert_eq!(state.budget.max_actions, Some(8));
+    assert_eq!(state.budget.max_runtime_secs, Some(120));
+
+    // A state cache without budgets or revision round-trips with the
+    // optional fields omitted (not null).
+    let prepared = RunStateRecord::try_new(
+        libremodeler_core::RunId::new("run-000002").unwrap(),
+        libremodeler_core::RunBudget::new(),
+    )
+    .unwrap();
+    let value = serde_json::to_value(&prepared).unwrap();
+    assert!(value.get("budget").is_some());
+    assert!(
+        value["budget"]
+            .as_object()
+            .expect("budget object")
+            .is_empty()
+    );
+    assert!(value.get("current_revision").is_none());
 }
 
 #[test]

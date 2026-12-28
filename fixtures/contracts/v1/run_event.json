@@ -1,0 +1,10 @@
+{
+  "contract_version": 1,
+  "run_id": "run-000001",
+  "seq": 1,
+  "kind": {
+    "type": "state_changed",
+    "from": "prepared",
+    "to": "planning"
+  }
+}

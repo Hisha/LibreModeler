@@ -80,7 +80,9 @@ dependencies = [
 name = "libremodeler-cli"
 version = "0.1.0"
 dependencies = [
+ "libremodeler-backends",
  "libremodeler-core",
+ "serde_json",
 ]
 
 [[package]]

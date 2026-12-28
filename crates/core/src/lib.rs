@@ -18,6 +18,10 @@
 //! (adapter trait, lifecycle, health, cancellation and result types) and the
 //! [`registry`] module (typed versioned operation registry). Adapter
 //! implementations live outside core, so core never imports adapter code.
+//!
+//! LM-005 adds the run state machine, run events, budgets and the
+//! deterministic run engine in the [`run`] module; see
+//! `docs/run-state-machine.md`.
 
 /// Human-readable application name.
 pub const APP_NAME: &str = "LibreModeler";
@@ -43,6 +47,7 @@ pub mod id;
 pub mod operations;
 pub mod records;
 pub mod registry;
+pub mod run;
 pub mod storage;
 pub mod units;
 
@@ -67,6 +72,10 @@ pub use records::{
 pub use registry::{
     FieldKind, FieldSpec, InputSchema, OperationDefinition, OperationEffect, OperationRegistry,
     standard_definitions,
+};
+pub use run::{
+    PlannedAction, RunBudget, RunEngine, RunEvent, RunEventKind, RunOutcome, RunState,
+    RunStateRecord,
 };
 pub use storage::{ProjectStore, StorageError};
 pub use units::{

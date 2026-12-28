@@ -27,8 +27,9 @@ use sha2::{Digest, Sha256};
 
 use crate::contracts::CONTRACT_VERSION;
 use crate::error::{ContractError, ErrorCategory};
-use crate::id::ProjectId;
-use crate::records::{ProjectManifest, Revision};
+use crate::id::{ProjectId, RunId};
+use crate::records::{ProjectManifest, Revision, RunRecord};
+use crate::run::{RunEvent, RunStateRecord};
 
 /// Name of the versioned project manifest inside the project root.
 pub const MANIFEST_FILE: &str = "project.json";
@@ -36,8 +37,20 @@ pub const MANIFEST_FILE: &str = "project.json";
 pub const LOCK_FILE: &str = "project.lock";
 /// Directory holding revision records.
 pub const REVISIONS_DIR: &str = "revisions";
+/// Directory holding one subdirectory per run (`runs/<run_id>/`; DESIGN.md 11.3).
+pub const RUNS_DIR: &str = "runs";
+/// Name of the run record inside a run directory.
+pub const RUN_RECORD_FILE: &str = "run.json";
+/// Name of the persisted run state cache inside a run directory.
+pub const RUN_STATE_FILE: &str = "run_state.json";
+/// Name of the append-only run event log inside a run directory.
+pub const RUN_EVENTS_FILE: &str = "events.jsonl";
+/// Name of the durable cancellation marker inside a run directory. Its
+/// presence means cancellation was requested for that run (cross-process
+/// cancellation hook; LM-005).
+pub const RUN_CANCEL_FILE: &str = "cancel";
 /// Layout directories created by [`ProjectStore::init`] (DESIGN.md 11.1).
-pub const LAYOUT_DIRS: [&str; 5] = ["references", REVISIONS_DIR, "runs", "exports", "evidence"];
+pub const LAYOUT_DIRS: [&str; 5] = ["references", REVISIONS_DIR, RUNS_DIR, "exports", "evidence"];
 
 /// Structured storage error with a DESIGN.md 11.4 category mapping.
 #[derive(Debug)]
@@ -641,6 +654,332 @@ impl ProjectStore {
         Ok(revisions)
     }
 
+    /// Resolves the directory of run `run_id` inside `runs/`, applying the
+    /// file-name stem safety rules (run ids are token-checked ids and may
+    /// contain characters like `/` or `..`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::PathEscape`] when the run id is not safe as a
+    /// file name.
+    fn run_dir(&self, run_id: &RunId) -> Result<PathBuf, StorageError> {
+        check_file_stem("run", run_id.as_str())?;
+        Ok(self.root.join(RUNS_DIR).join(run_id.as_str()))
+    }
+
+    /// Saves a run record atomically to `runs/<run_id>/run.json`.
+    ///
+    /// The run must belong to this project (record validation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidContract`] for invalid or foreign
+    /// records, [`StorageError::PathEscape`] for unsafe run ids and
+    /// [`StorageError::Io`] on write failures.
+    pub fn save_run(&self, record: &RunRecord) -> Result<(), StorageError> {
+        record.validate()?;
+        if record.project_id != self.manifest.project_id {
+            return Err(StorageError::InvalidContract {
+                detail: "run record does not belong to this project".to_owned(),
+            });
+        }
+        let dir = self.run_dir(&record.run_id)?;
+        let path = dir.join(RUN_RECORD_FILE);
+        let bytes = serde_json::to_vec_pretty(record).map_err(|err| StorageError::Io {
+            path: path.clone(),
+            detail: err.to_string(),
+        })?;
+        atomic_write(&path, &bytes)
+    }
+
+    /// Saves the run state cache atomically to `runs/<run_id>/run_state.json`.
+    ///
+    /// The state must belong to the same run as `record`; the run record is
+    /// not rewritten here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidContract`] for invalid states or a
+    /// run-id mismatch, [`StorageError::PathEscape`] for unsafe run ids and
+    /// [`StorageError::Io`] on write failures.
+    pub fn save_run_state(
+        &self,
+        record: &RunRecord,
+        state: &RunStateRecord,
+    ) -> Result<(), StorageError> {
+        state.validate()?;
+        if state.run_id != record.run_id {
+            return Err(StorageError::InvalidContract {
+                detail: format!(
+                    "run state belongs to run '{}' but the record is for run '{}'",
+                    state.run_id, record.run_id
+                ),
+            });
+        }
+        let dir = self.run_dir(&record.run_id)?;
+        let path = dir.join(RUN_STATE_FILE);
+        let bytes = serde_json::to_vec_pretty(state).map_err(|err| StorageError::Io {
+            path: path.clone(),
+            detail: err.to_string(),
+        })?;
+        atomic_write(&path, &bytes)
+    }
+
+    /// Reads the run record from `runs/<run_id>/run.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when the record is missing,
+    /// [`StorageError::CorruptManifest`] for unreadable, future-version,
+    /// un-migratable, misnamed or foreign documents, and
+    /// [`StorageError::Io`] on read failures.
+    pub fn load_run_record(&self, run_id: &RunId) -> Result<RunRecord, StorageError> {
+        let dir = self.run_dir(run_id)?;
+        let path = dir.join(RUN_RECORD_FILE);
+        let bytes = fs::read(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => StorageError::NotFound { path: path.clone() },
+            _ => io_error(&path, err),
+        })?;
+        let record: RunRecord = parse_with_migration(&path, &bytes)?;
+        record.validate()?;
+        if record.run_id != *run_id {
+            let detail = format!(
+                "file content names run '{}' but '{RUN_RECORD_FILE}' was requested for run '{}'",
+                record.run_id, run_id
+            );
+            return Err(StorageError::CorruptManifest { path, detail });
+        }
+        if record.project_id != self.manifest.project_id {
+            return Err(StorageError::CorruptManifest {
+                path,
+                detail: "run record belongs to a different project".to_owned(),
+            });
+        }
+        Ok(record)
+    }
+
+    /// Reads the run state cache from `runs/<run_id>/run_state.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when the state file is missing,
+    /// [`StorageError::CorruptManifest`] for unreadable, future-version,
+    /// un-migratable or foreign documents, and [`StorageError::Io`] on read
+    /// failures.
+    pub fn load_run_state(&self, run_id: &RunId) -> Result<RunStateRecord, StorageError> {
+        let dir = self.run_dir(run_id)?;
+        let path = dir.join(RUN_STATE_FILE);
+        let bytes = fs::read(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => StorageError::NotFound { path: path.clone() },
+            _ => io_error(&path, err),
+        })?;
+        let state: RunStateRecord = parse_with_migration(&path, &bytes)?;
+        state.validate()?;
+        if state.run_id != *run_id {
+            let detail = format!(
+                "file content names run '{}' but '{RUN_STATE_FILE}' was requested for run '{}'",
+                state.run_id, run_id
+            );
+            return Err(StorageError::CorruptManifest { path, detail });
+        }
+        Ok(state)
+    }
+
+    /// Appends events to the append-only log `runs/<run_id>/events.jsonl`.
+    ///
+    /// Each event is written as one compact JSON line. Events must belong to
+    /// `run_id`, validate, and continue the sequence contiguously from the
+    /// events already on disk (append-only integrity: duplicate or gapped
+    /// sequence numbers are rejected). Events are flushed and synced before
+    /// this returns, so a later state-file write observes a complete log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidContract`] for foreign or invalid
+    /// events or a non-contiguous sequence, [`StorageError::PathEscape`] for
+    /// unsafe run ids, [`StorageError::CorruptManifest`] when the existing
+    /// log cannot be parsed, and [`StorageError::Io`] on append failures.
+    pub fn append_run_events(
+        &self,
+        run_id: &RunId,
+        events: &[RunEvent],
+    ) -> Result<(), StorageError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let dir = self.run_dir(run_id)?;
+        let path = dir.join(RUN_EVENTS_FILE);
+
+        // Integrity: the batch must continue the on-disk sequence.
+        let existing = self.run_events(run_id)?;
+        let next_seq = existing.len() as u64 + 1;
+        for (index, event) in events.iter().enumerate() {
+            event.validate()?;
+            if event.run_id != *run_id {
+                return Err(StorageError::InvalidContract {
+                    detail: format!(
+                        "event {index} belongs to run '{}' but the log is for run '{}'",
+                        event.run_id, run_id
+                    ),
+                });
+            }
+            if event.seq != next_seq + index as u64 {
+                return Err(StorageError::InvalidContract {
+                    detail: format!(
+                        "event {index} has seq {} but the log expects seq {}",
+                        event.seq,
+                        next_seq + index as u64
+                    ),
+                });
+            }
+        }
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|err| io_error(&path, err))?;
+        for record in events {
+            let mut line = serde_json::to_vec(record).map_err(|err| StorageError::Io {
+                path: path.clone(),
+                detail: err.to_string(),
+            })?;
+            line.push(b'\n');
+            file.write_all(&line).map_err(|err| io_error(&path, err))?;
+        }
+        file.flush().map_err(|err| io_error(&path, err))?;
+        file.sync_all().map_err(|err| io_error(&path, err))?;
+        Ok(())
+    }
+
+    /// Reads the event log `runs/<run_id>/events.jsonl` in append order.
+    ///
+    /// Every line is parsed through migration dispatch and validated. A
+    /// missing log reads as empty (a run may not have events yet).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::PathEscape`] for unsafe run ids,
+    /// [`StorageError::CorruptManifest`] for unreadable or invalid lines and
+    /// [`StorageError::Io`] on read failures.
+    pub fn run_events(&self, run_id: &RunId) -> Result<Vec<RunEvent>, StorageError> {
+        let dir = self.run_dir(run_id)?;
+        let path = dir.join(RUN_EVENTS_FILE);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(io_error(&path, err)),
+        };
+        let mut events = Vec::new();
+        for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let line_path = path.clone();
+            let event: RunEvent = parse_with_migration(&line_path, line).map_err(|err| {
+                let detail = format!("line {}: {err}", index + 1);
+                match err {
+                    StorageError::CorruptManifest { .. } => StorageError::CorruptManifest {
+                        path: path.clone(),
+                        detail,
+                    },
+                    other => other,
+                }
+            })?;
+            event.validate()?;
+            if event.run_id != *run_id {
+                return Err(StorageError::CorruptManifest {
+                    path,
+                    detail: format!(
+                        "line {} belongs to run '{}' but the log is for run '{}'",
+                        index + 1,
+                        event.run_id,
+                        run_id
+                    ),
+                });
+            }
+            events.push(event);
+        }
+        Ok(events)
+    }
+
+    /// Lists the run ids stored under `runs/`, in name order.
+    ///
+    /// Only subdirectories containing a [`RUN_RECORD_FILE`] are reported;
+    /// other entries are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] when the runs directory cannot be read.
+    pub fn runs(&self) -> Result<Vec<RunId>, StorageError> {
+        let dir = self.root.join(RUNS_DIR);
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|err| io_error(&dir, err))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_dir() && path.join(RUN_RECORD_FILE).is_file())
+            .collect();
+        entries.sort();
+        let mut runs = Vec::new();
+        for path in entries {
+            let stem = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let run_id = RunId::new(stem).map_err(|err| StorageError::CorruptManifest {
+                path,
+                detail: err.to_string(),
+            })?;
+            runs.push(run_id);
+        }
+        Ok(runs)
+    }
+
+    /// Requests cancellation of a run by writing the durable marker
+    /// `runs/<run_id>/cancel` (cross-process cancellation hook; LM-005).
+    ///
+    /// Idempotent: requesting cancellation twice succeeds. The marker is
+    /// observed by [`ProjectStore::run_cancellation_requested`] and honored
+    /// by the run engine at its next check point.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::PathEscape`] for unsafe run ids and
+    /// [`StorageError::Io`] on write failures.
+    pub fn request_run_cancellation(&self, run_id: &RunId) -> Result<(), StorageError> {
+        let dir = self.run_dir(run_id)?;
+        let path = dir.join(RUN_CANCEL_FILE);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let holder = format!("pid={} started={}s", std::process::id(), unix_seconds());
+                let _ = file.write_all(holder.as_bytes());
+                let _ = file.flush();
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(io_error(&path, err)),
+        }
+    }
+
+    /// Returns whether cancellation was requested for a run, via the durable
+    /// marker `runs/<run_id>/cancel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::PathEscape`] for unsafe run ids and
+    /// [`StorageError::Io`] on unexpected read failures.
+    pub fn run_cancellation_requested(&self, run_id: &RunId) -> Result<bool, StorageError> {
+        let dir = self.run_dir(run_id)?;
+        let path = dir.join(RUN_CANCEL_FILE);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(io_error(&path, err)),
+        }
+    }
+
     /// Computes the SHA-256 checksum of a project-relative artifact file.
     ///
     /// # Errors
@@ -664,16 +1003,19 @@ impl ProjectStore {
     /// Fully validates the project (DESIGN.md 11.1, 11.2).
     ///
     /// Checks the manifest, the layout directories, every revision document,
-    /// and every recorded artifact checksum: for each artifact with a recorded
-    /// `sha256`, the file must exist inside the project and its contents must
-    /// hash to the recorded value.
+    /// every recorded artifact checksum, and every run: for each run with a
+    /// state cache, `last_event_seq` must not exceed the number of events on
+    /// disk (a crash between event append and state write leaves the state
+    /// file one event behind, which stays valid), and the state cache must
+    /// reference the same run as its record.
     ///
     /// # Errors
     ///
     /// Returns the first structured error found: [`StorageError::NotFound`]
     /// for missing layout/artifact files, [`StorageError::HashMismatch`] for
-    /// altered artifacts, or [`StorageError::CorruptManifest`] for invalid
-    /// revision documents.
+    /// altered artifacts, [`StorageError::CorruptManifest`] for invalid
+    /// revision or run documents, or [`StorageError::InvalidContract`] for a
+    /// state cache that outruns its event log.
     pub fn validate(&self) -> Result<(), StorageError> {
         self.manifest.validate()?;
         for dir in LAYOUT_DIRS {
@@ -699,6 +1041,87 @@ impl ProjectStore {
                         actual,
                     });
                 }
+            }
+        }
+        self.validate_runs()?;
+        Ok(())
+    }
+
+    /// Validates every run directory under `runs/` (LM-005).
+    ///
+    /// Checks record/state integrity and the event-log invariant:
+    /// `last_event_seq` must not exceed the number of persisted events.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::CorruptManifest`] for invalid run documents
+    /// and [`StorageError::InvalidContract`] when a state cache references
+    /// more events than the log holds.
+    fn validate_runs(&self) -> Result<(), StorageError> {
+        let runs_dir = self.root.join(RUNS_DIR);
+        if !runs_dir.is_dir() {
+            return Ok(());
+        }
+        let mut entries: Vec<PathBuf> = fs::read_dir(&runs_dir)
+            .map_err(|err| io_error(&runs_dir, err))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_dir())
+            .collect();
+        entries.sort();
+        for dir in entries {
+            let record_path = dir.join(RUN_RECORD_FILE);
+            if !record_path.is_file() {
+                // Not a run directory (or a partially created one): skipped
+                // by `runs()`; validation only covers recorded runs.
+                continue;
+            }
+            let bytes = fs::read(&record_path).map_err(|err| io_error(&record_path, err))?;
+            let record: RunRecord = parse_with_migration(&record_path, &bytes)?;
+            record.validate()?;
+            let Some(stem) = dir.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if stem != record.run_id.as_str() {
+                let detail = format!(
+                    "directory name '{stem}' does not match run id '{}'",
+                    record.run_id
+                );
+                return Err(StorageError::CorruptManifest {
+                    path: record_path,
+                    detail,
+                });
+            }
+            if record.project_id != self.manifest.project_id {
+                return Err(StorageError::CorruptManifest {
+                    path: record_path,
+                    detail: "run record belongs to a different project".to_owned(),
+                });
+            }
+            let state_path = dir.join(RUN_STATE_FILE);
+            if !state_path.is_file() {
+                continue;
+            }
+            let bytes = fs::read(&state_path).map_err(|err| io_error(&state_path, err))?;
+            let state: RunStateRecord = parse_with_migration(&state_path, &bytes)?;
+            state.validate()?;
+            if state.run_id != record.run_id {
+                let detail = format!(
+                    "state cache names run '{}' but the record is for run '{}'",
+                    state.run_id, record.run_id
+                );
+                return Err(StorageError::CorruptManifest {
+                    path: state_path,
+                    detail,
+                });
+            }
+            let event_count = self.run_events(&record.run_id)?.len() as u64;
+            if state.last_event_seq > event_count {
+                return Err(StorageError::InvalidContract {
+                    detail: format!(
+                        "run '{}' state cache claims seq {} but the event log holds {} event(s)",
+                        record.run_id, state.last_event_seq, event_count
+                    ),
+                });
             }
         }
         Ok(())

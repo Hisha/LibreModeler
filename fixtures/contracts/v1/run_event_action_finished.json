@@ -1,0 +1,15 @@
+{
+  "contract_version": 1,
+  "run_id": "run-000001",
+  "seq": 4,
+  "kind": {
+    "type": "action_finished",
+    "action_id": "act-000001",
+    "status": "failed",
+    "error": {
+      "category": "backend_failure",
+      "backend": "mock",
+      "detail": "boolean union produced an empty mesh"
+    }
+  }
+}
