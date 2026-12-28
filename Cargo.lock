@@ -73,6 +73,7 @@ name = "libremodeler-backends"
 version = "0.1.0"
 dependencies = [
  "libremodeler-core",
+ "serde",
  "serde_json",
 ]
 

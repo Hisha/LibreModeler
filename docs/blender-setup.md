@@ -1,0 +1,230 @@
+# Blender discovery, bridge and setup
+
+**Implements:** LM-006 (DESIGN.md sections 3.2, 8.2, 13, 14).
+**Code:** `crates/backends/src/blender.rs` (launcher and discovery),
+`adapters/blender/lm_bridge.py` (Python bridge, embedded into the binary at
+build time).
+**Tests:** `crates/backends/tests/blender_bridge.rs` (fake-executable
+integration), `crates/backends/tests/blender_real.rs` (real-Blender
+integration; skips loudly when Blender is absent).
+
+This document is normative for the LM-006 bridge protocol and launcher
+behavior, and records the tested Blender versions and installation
+configuration. A subprocess with a restricted environment is **not** a
+security sandbox (DESIGN.md 13.2); section 6 lists the isolation limits.
+
+## 1. Architecture
+
+LibreModeler launches one bounded Blender background process per job
+(DESIGN.md 3.2: no persistent worker in LM-006):
+
+```text
+run_job(config, workdir, request)
+  ├─ resolve executable            (config → LIBREMODELOR_BLENDER → PATH)
+  ├─ write workdir/lm_bridge.py    (embedded, reviewed application code)
+  ├─ write workdir/request.json    (protocol v1)
+  ├─ remove stale workdir/response.json
+  ├─ spawn: blender --background --disable-autoexec --factory-startup
+  │           --python-exit-code 1 --python lm_bridge.py -- request.json response.json
+  │           (argument array; minimal environment; cwd = workdir)
+  ├─ stdout + stderr → workdir/blender.log        (diagnostics only)
+  ├─ wait until config.job_timeout; on expiry kill + reap
+  └─ parse + validate workdir/response.json       (the only protocol channel)
+```
+
+Discovery (`discover`) additionally probes `blender --version` and
+`blender --help` (the latter to detect `--disable-autoexec` support) and
+then runs one real `health` job. A `DiscoveryReport` is returned only when
+every step succeeded, which means the bridge handshake completed on
+protocol v1 — i.e. the bridge is compatible.
+
+### Job directory contract
+
+The caller provides a **project-specific, job-specific** working directory
+(for example `<project>/.lm/jobs/<job_id>/`). The launcher creates it if
+missing and owns exactly these files inside it:
+
+| File | Role |
+|------|------|
+| `lm_bridge.py` | The embedded bridge script (rewritten every job). |
+| `request.json` | The request sent to the bridge. |
+| `response.json` | The structured result channel (written by the bridge; removed before each spawn so a stale document can never be read). |
+| `blender.log` | Blender's stdout and stderr (diagnostics; never parsed as protocol data). |
+
+Reusing one directory for concurrent jobs is not supported; the directory
+must be exclusive to one job.
+
+## 2. Bridge protocol v1
+
+Both documents are single JSON objects. `protocol_version` must be `1` in
+both directions; the bridge echoes `request_id` so responses can never be
+cross-wired between jobs.
+
+Request (launcher → bridge):
+
+```json
+{"protocol_version": 1, "request_id": "req-...", "operation": "health", "payload": {}}
+```
+
+- `operation` — the bridge is the authority on which operations it accepts;
+  unknown operations are rejected with a structured `invalid_input` error.
+  The current bridge implements exactly `health` (`BRIDGE_OPERATIONS`).
+- `payload` — optional plain data. It is never executed as code
+  (DESIGN.md 13.2: no arbitrary model-generated Python).
+
+Response (bridge → launcher), success:
+
+```json
+{"protocol_version": 1, "request_id": "req-...", "status": "ok",
+ "result": {"blender_version": "5.3.0", "blender_version_tuple": [5, 3, 0],
+            "python_version": "3.13.13", "capabilities": ["health"]}}
+```
+
+Response, failure:
+
+```json
+{"protocol_version": 1, "request_id": "req-...", "status": "error",
+ "error": {"category": "invalid_input", "detail": "..."}}
+```
+
+The launcher validates the envelope (protocol version, `request_id` echo,
+`status`/`result`/`error` consistency) before trusting any content, and maps
+bridge error categories onto `ContractError` categories: `invalid_input` →
+`InvalidInput`, `backend_failure` → `BackendFailure`, anything else →
+`BackendFailure` with the reported category in the detail.
+
+Exit codes (with `--python-exit-code 1`): `0` script completed, `1` handled
+error (a structured error response is still written), `2` usage error. The
+response document is authoritative; the exit code is corroborating evidence
+and is reported in the error detail when no valid response exists. Note that
+Python exceptions exit **0** by default in Blender — the
+`--python-exit-code 1` flag is therefore mandatory, and every job passes it.
+
+### Argument parsing note
+
+Inside Blender, `sys.argv` is the full command line; the bridge takes its
+arguments after the **last** `--` (empirically confirmed on Blender 5.3.0,
+2026-12-28). The bridge is always passed via `--python`; a bare positional
+`.py` argument would be treated as a file to open and fails under
+`--disable-autoexec`.
+
+## 3. Safety flags
+
+Every job passes:
+
+| Flag | Purpose |
+|------|---------|
+| `--background` | No UI; headless operation. |
+| `--disable-autoexec` | Disables automatic execution of embedded scripts from untrusted files (DESIGN.md 13.2). Support is detected during discovery via the `--help` output (`DiscoveryReport::autoexec_disable_supported`) and reported, not assumed. |
+| `--factory-startup` | Ignores user startup configuration; deterministic, reproducible jobs. |
+| `--python-exit-code 1` | Makes handled script errors exit non-zero (crash detection). |
+
+## 4. Timeout, cancellation and cleanup
+
+- Every job has a deadline (`BlenderConfig::job_timeout`, default 120 s).
+- On expiry the launcher kills the child (`SIGKILL`) and reaps it, then
+  fails with `ErrorCategory::ResourceExhausted`. `blender.log` is preserved
+  in the job directory for diagnosis.
+- A `try_wait` failure also kills and reaps before returning; no owned
+  process is ever left behind by `run_job`.
+- **Limitation:** only the direct child is tracked. A Blender process that
+  spawns descendants (e.g. render workers) is not killed by the launcher;
+  those descendants may outlive the job. Persistent workers are future
+  scope (DESIGN.md 3.2) with their own cleanup guarantees.
+- LM-006 has no cross-process cancellation channel: cancellation between
+  processes is the run engine's durable marker (LM-005), not a signal to
+  Blender.
+
+## 5. Environment minimization
+
+The child starts with `env_clear()` plus only these forwarded variables
+(DESIGN.md 13.2): `PATH`, `HOME`, `USERPROFILE`, `SYSTEMROOT`, `WINDIR`,
+`TEMP`, `TMP`, `LANG`, `LC_ALL`. Everything else in the parent environment
+is removed. The bridge performs no network access, and the launcher opens no
+sockets; local operation works without external network access
+(DESIGN.md 13.3).
+
+## 6. Isolation limits (read before trusting backend output)
+
+A dedicated subprocess with a minimal environment and disabled script
+auto-execution reduces exposure but is **not a sandbox** (DESIGN.md 13.2):
+
+- The Blender process runs with the user's full OS privileges and can read
+  and write anything the user can.
+- `--disable-autoexec` stops *automatic* execution of embedded scripts in
+  files; it does not prevent the reviewed bridge (which is part of the
+  application) from doing what it does, and it is not a defense against a
+  compromised Blender binary.
+- Filesystem isolation is enforced at the application layer: paths must be
+  resolved and validated against approved project/input locations before
+  being sent in requests (DESIGN.md 13.1).
+- Use OS-level isolation (containers, sandboxes) for untrusted inputs where
+  the platform supports it; document what it does and does not cover.
+
+Backend responses (including `response.json` content) are untrusted input:
+the launcher validates schema, protocol version and request-id echo before
+use, and callers must still validate sizes and paths before acting on
+results.
+
+## 7. Installation and configuration
+
+### Tested versions
+
+| Blender | Platform | Build | Result |
+|---------|----------|-------|--------|
+| 5.3.0 | Linux x64 (this repo's development container) | hash `02f0899d78e3`, built 2026-11-10 | Discovery, health probe, error round-trip, timeout handling all verified (LM-006 evidence). |
+
+No other Blender version has been tested. The bridge uses only stable
+`bpy` APIs (`bpy.app.version`, `bpy.app.version_string`) and the standard
+library; older versions (2.90+) are expected to work but are **untested**.
+
+### Linux
+
+1. Install Blender 5.3.0 (or a newer tested release), e.g. from
+   <https://www.blender.org/download/> or the distro package.
+2. Make sure the executable is reachable, in this order of preference:
+   - explicit configuration (`BlenderConfig::executable`),
+   - the `LIBREMODELOR_BLENDER` environment variable pointing at the
+     executable,
+   - `blender` on `PATH`.
+   A configured or environment-provided path that does not exist fails with
+   `InvalidInput`; the launcher never silently falls back from a
+   misconfigured path.
+3. Verify: `blender --version` prints a `Blender <major>.<minor>.<patch>`
+   line, and `blender --help | grep disable-autoexec` finds the flag.
+
+### Windows (documented, untested)
+
+No Windows host was available for LM-006, so the following is **not
+verified by execution** and must be re-verified on a Windows machine before
+being relied on:
+
+1. Install Blender from <https://www.blender.org/download/> (the installer
+   or the Microsoft Store build both work).
+2. Configuration is identical: `BlenderConfig::executable`,
+   `LIBREMODELOR_BLENDER`, or `blender.exe` on `PATH` (the launcher checks
+   `blender.exe` first on Windows).
+3. The environment allowlist includes the Windows-specific variables
+   (`USERPROFILE`, `SYSTEMROOT`, `WINDIR`, `TEMP`, `TMP`).
+4. Expected differences to check: path separators in job directories (the
+   code uses `PathBuf` throughout), process kill semantics (the launcher
+   uses `std::process`, which maps to TerminateProcess on Windows), and
+   the `--disable-autoexec` flag spelling in `--help` output.
+
+## 8. Error categories
+
+| Condition | Category |
+|-----------|----------|
+| No executable resolvable; configured/env path missing or not executable; invalid request; unwritable working directory | `InvalidInput` |
+| Deadline expired (child killed and reaped) | `ResourceExhausted` |
+| Spawn failure; exit without a valid response; malformed or protocol-incompatible response; bridge-reported `backend_failure`; unparsable `--version` output | `BackendFailure` |
+
+## 9. Scope boundaries (LM-006)
+
+- No persistent worker: one bounded process per job (DESIGN.md 3.2).
+- No arbitrary model-generated Python: the bridge is reviewed application
+  code embedded in the binary; request payloads are data only.
+- No network service: neither the launcher nor the bridge opens sockets.
+- The full `BackendAdapter` implementation for Blender (operation registry
+  wiring, mesh operations) is LM-007 scope; LM-006 delivers discovery and
+  the bridge only.
