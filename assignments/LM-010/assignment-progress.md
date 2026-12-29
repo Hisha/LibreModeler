@@ -1,6 +1,6 @@
 # LM-010 — Progress
 
-**Status**  In progress
+**Status**  Complete
 
 ## Baseline
 
@@ -158,7 +158,17 @@ VERIFIED only with recorded commands + artifacts under `evidence/`.
       (`crates/backends/tests/workflow_real.rs`, 3 tests) + CLI surface
       (`crates/cli/tests/commands.rs`, 3 new tests + extended usage/help cases).
 - [x] Run fmt/clippy/test + assignment-pack verifier; capture evidence `00`…`08`.
-- [ ] Close the register (Complete) with CI run ids; two-commit close-out; stop.
+- [x] Close the register (Complete) with CI run ids; two-commit close-out; stop.
+
+### Close-out
+
+- Implementation commit `10f2a6caa2ea612c3c79ce89001cd52cbcca8aeb` (`10f2a6c`) pushed to
+  `origin/main`; CI run `52431326969` completed **success** on that SHA
+  (`evidence/09-ci-implementation-summary.json`). CI has no Blender, so the real-Blender
+  suites skip there; the local runs in `evidence/04`–`06` are the acceptance execution
+  evidence.
+- This progress-only commit closes the register. (A register-only commit cannot cite its own
+  CI run; its result is recorded in the handoff report after push.)
 
 ## Verification results (2026-12-28, Blender 5.3.0)
 
