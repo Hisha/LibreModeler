@@ -1,6 +1,6 @@
 # LM-015 — Progress
 
-**Status** In progress
+**Status** Complete
 
 ## Plan
 
@@ -66,7 +66,7 @@ Close the crash-recovery gaps the dependencies deliberately deferred:
 | LM015-A2 | Restart does not duplicate operations or overwrite external edits | VERIFIED | `crash_before_dispatch_resumes_without_repeating` (executed exactly once), Retry path (exactly once more), Skip path (never), confirmed-complete path (never repeated); external-edit test asserts edited file byte-preserved after import and after failed import |
 | LM015-A3 | Corrupt/ambiguous state yields recoverable diagnostic with preserved evidence | VERIFIED | `corrupt_document_is_tolerated_per_document` (one corrupt file, rest audited; evidence bytes preserved; load fails closed), `corrupt_journal_is_reported_and_run_loading_still_fails_closed`, audit `CorruptDocument` findings carry the path + reason |
 | LM015-V1 | Gates: fmt, clippy `-D warnings`, workspace tests, pack verify, targeted tests; evidence logs | VERIFIED | `evidence/00-fmt.log` exit=0; `evidence/01-clippy.log` exit=0; `evidence/02-test-workspace.log` exit=0 (30 suites, 0 failed); `evidence/03-pack-verify.log` exit=0; `evidence/04-recovery-tests.log` exit=0 (17/17) — all 2026-12-29. No live backend/provider test required: LM-015 is core-library-scoped (no CLI/provider changes). |
-| LM015-V2 | Two-commit close-out (implementation → CI → register-only commit) | PENDING | after V1 |
+| LM015-V2 | Two-commit close-out (implementation → CI → register-only commit) | VERIFIED | implementation commit `c38948f`; CI run 52604273005 green (`evidence/05-ci.log`); this register-only commit closes the assignment |
 
 ## Preflight findings (driving the design)
 
@@ -132,7 +132,9 @@ Close the crash-recovery gaps the dependencies deliberately deferred:
 - `cargo test --workspace`: all suites green (2026-12-29).
 - `cargo fmt --all -- --check`: clean. `cargo clippy --workspace --all-targets
   -- -D warnings`: clean.
-- Final gate re-run + numbered evidence logs: pending (V1).
+- Final gates captured as numbered evidence logs (2026-12-29):
+  `00-fmt.log`, `01-clippy.log`, `02-test-workspace.log`,
+  `03-pack-verify.log`, `04-recovery-tests.log`, `05-ci.log` — all exit=0.
 
 ## Decisions and limitations
 
@@ -191,6 +193,7 @@ Close the crash-recovery gaps the dependencies deliberately deferred:
 
 ## Handoff
 
-Read `assignment.md` and this file. Remaining: final gate re-run + numbered
-evidence logs (V1), two-commit close-out with CI watch (V2). LM-016 is the
-next eligible assignment.
+Read `assignment.md` and this file. LM-015 is complete: implementation
+commit `c38948f`, CI run 52604273005 green, all register rows verified with
+evidence under `evidence/` (git-ignored). LM-016 is the next eligible
+assignment.
