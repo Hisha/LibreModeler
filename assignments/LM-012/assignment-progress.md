@@ -1,6 +1,6 @@
 # LM-012 — Progress
 
-**Status**  In progress
+**Status**  Complete
 
 ## Baseline
 
@@ -125,7 +125,7 @@ universal reconstruction or guaranteed image similarity."
 | A003 | Acceptance criteria | A text-only provider cannot pass autonomous visual acceptance | Unit test with a text-only mock adapter (`image_input` `Unavailable`) | `observe()` returns `Inconclusive(ProviderWithoutImageInput)` without calling `complete()`; no code path yields `Observed` for such a provider | Service checks `capabilities().image_input_available()` **before any filesystem access or exchange**; text-only mock adapter → `Inconclusive(ProviderWithoutImageInput)` with zero `complete()` calls (unit test asserts the call counter); end-to-end integration test covers the LM-011 runtime-downgrade path (HTTP 400 image rejection → capability `Unavailable` → later observation inconclusive without an exchange) | `02-test-workspace.log` (`text_only_adapter_yields_inconclusive_without_any_exchange`, `image_rejection_downgrades_capability_and_blocks_later_observation`) | COMPLETE |
 | D001 | Deliverable | `assignment-progress.md` maintained throughout | Inspection | Register updated with plans, actual results, decisions, limitations and handoff | this file | — | COMPLETE |
 | D002 | Deliverable | Evidence saved under `assignments/LM-012/evidence/`; no credentials recorded | Inspection | Numbered logs ending `exit=N`; fixture artifacts for the live run; grep for credential-like strings clean; evidence dir git-ignored (only `.gitkeep` tracked) | Logs `00`–`07` + `artifacts/` (report.json, reference.png, render.png) saved; every log ends `exit=0`; git grep for endpoint/credential strings clean in source (endpoint IP appears only in progress registers per LM-011 precedent — environment baseline documentation, no credential exists); evidence dir git-ignored (`git check-ignore` confirmed; only `.gitkeep` tracked) | `06-scope-boundary.log`, `07-config-hygiene.log` | COMPLETE |
-| D003 | Deliverable | Work committed and pushed; CI checked | Inspection | Commits pushed to `origin/main` (authorized); CI green on implementation SHA | pending — implementation commit then CI watch, then close-out commit citing the CI run id | — | PENDING |
+| D003 | Deliverable | Work committed and pushed; CI checked | Inspection | Commits pushed to `origin/main` (authorized); CI green on implementation SHA | Implementation `f4467e0` + lint fix `27d3518` pushed; CI run 52502172232 (`f4467e0`) failed at Lint (clippy 1.101 `chunks_exact_to_as_chunks` lint, newer than local 1.93.1 — fixed in `27d3518` using `as_chunks_mut`, stable since 1.88); CI run **52502923600** (`27d3518`) **success** (fmt/lint/build/test all green) | `08-ci.log` | COMPLETE |
 
 ## Work sequence
 
@@ -143,8 +143,8 @@ universal reconstruction or guaranteed image similarity."
       known reference/render pair, evidence artifacts saved) — live run
       executed and passed (A2 COMPLETE).
 - [x] Docs: `docs/visual-observation.md`, ADR 0007 (vision module placement).
-- [x] Run fmt/clippy/test + assignment-pack verifier; capture evidence `00`…`07`.
-- [ ] Close the register (Complete) with CI run ids; two-commit close-out;
+- [x] Run fmt/clippy/test + assignment-pack verifier; capture evidence `00`…`08`.
+- [x] Close the register (Complete) with CI run ids; two-commit close-out;
       stop.
 
 ## Decisions and limitations
@@ -196,15 +196,24 @@ Limitations (honest scope of what was verified):
 9. **Windows is unverified for this code** like the rest of the workspace;
    path handling uses the existing core validators and canonicalization,
    but no Windows CI runner exists.
+10. **CI toolchain is newer than the local one.** CI installs
+    `dtolnay/rust-toolchain@stable` (clippy 1.101 at the time of writing);
+    the local toolchain is 1.93.1, which predates the
+    `chunks_exact_to_as_chunks` lint that failed the first CI run (fixed in
+    `27d3518` with `as_chunks_mut`, stable since 1.88 so compatible with the
+    workspace `rust-version`). Local gates are therefore a necessary but not
+    sufficient check; CI remains the authority. No rustup is available
+    locally to pre-check newer lints (installing one would need owner
+    authorization).
 
 ## Handoff
 
 Read `assignment.md` and this register. LM-012 is implemented, tested
 (unit + full-stack mock + live), documented (`docs/visual-observation.md`,
-ADR 0007) and committed; the close-out commit cites the CI run. The
-observation contract (`libremodeler_core::vision`) is ready for
-orchestration (LM-013) to consume: a workflow can wire either the native
-multimodal planner's adapter or a dedicated vision provider's adapter into
-`VisualObservationService` and gate acceptance on `Observed` outcomes
-(inconclusive never passes). Do not start LM-013 without an explicit
-instruction.
+ADR 0007), committed (`f4467e0` + lint fix `27d3518`) and CI-green
+(run 52502923600). The observation contract (`libremodeler_core::vision`)
+is ready for orchestration (LM-013) to consume: a workflow can wire either
+the native multimodal planner's adapter or a dedicated vision provider's
+adapter into `VisualObservationService` and gate acceptance on `Observed`
+outcomes (inconclusive never passes). Do not start LM-013 without an
+explicit instruction.
