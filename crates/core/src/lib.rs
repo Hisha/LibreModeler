@@ -50,6 +50,7 @@ pub mod error;
 pub mod evidence;
 pub mod id;
 pub mod operations;
+pub mod provider;
 pub mod records;
 pub mod registry;
 pub mod run;
@@ -75,6 +76,14 @@ pub use id::{
 };
 pub use operations::{
     Measurement, OperationName, OperationRequest, OperationResult, OperationStatus,
+};
+pub use provider::{
+    CapabilityProbeOutcome, CapabilityState, ContentPart, FinishReason, GenerationLimits,
+    KNOWN_IMAGE_MEDIA_TYPES, MAX_PROVIDER_IMAGE_BYTES, MAX_SCHEMA_DEPTH, ProviderAdapter,
+    ProviderCapabilities, ProviderCapabilityId, ProviderDescriptor, ProviderFailure,
+    ProviderFailureKind, ProviderImage, ProviderMessage, ProviderProbeReport, ProviderRequest,
+    ProviderResponse, ProviderRole, ProviderToolCall, ProviderUsage, ResponseSchema, SchemaField,
+    SchemaKind, ToolSchema,
 };
 pub use records::{
     ActionRecord, ArtifactRecord, ProjectManifest, Reference, Revision, RunRecord, SceneObject,
