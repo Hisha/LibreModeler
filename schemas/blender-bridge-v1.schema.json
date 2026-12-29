@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "blender-bridge-v1.schema.json",
   "title": "LibreModeler Blender bridge protocol v1",
-  "description": "Versioned external contract for the LibreModeler <-> Blender bridge (DESIGN.md 7, 13.2; LM-006 launcher, LM-007 operations, LM-009 view rendering). The Python bridge (adapters/blender/lm_bridge.py) is the authoritative runtime validator; this schema documents and pins the same contract so clients can validate requests and responses offline. Units are meters (_m) and radians throughout, in Blender's native right-handed Z-up frame, which is the LibreModeler canonical frame. Object identity is the lm_object_id custom property, addressed by object-id tokens (never display names). Every scene operation takes an absolute staged scene_path; successful mutations save back to it, rejected requests never touch it.",
+  "description": "Versioned external contract for the LibreModeler <-> Blender bridge (DESIGN.md 7, 13.2; LM-006 launcher, LM-007 operations, LM-009 view rendering, LM-016 hard-surface operations). The Python bridge (adapters/blender/lm_bridge.py) is the authoritative runtime validator; this schema documents and pins the same contract so clients can validate requests and responses offline. Units are meters (_m) and radians throughout, in Blender's native right-handed Z-up frame, which is the LibreModeler canonical frame. Object identity is the lm_object_id custom property, addressed by object-id tokens (never display names). Every scene operation takes an absolute staged scene_path; successful mutations save back to it, rejected requests never touch it.",
   "type": "object",
   "required": [
     "protocol_version",
@@ -32,6 +32,12 @@
         "object.transform",
         "object.set_parent",
         "object.join",
+        "mesh.boolean_union",
+        "mesh.boolean_difference",
+        "mesh.boolean_intersect",
+        "mesh.bevel",
+        "mesh.array",
+        "object.apply_modifiers",
         "view.render"
       ]
     },
@@ -253,6 +259,138 @@
         "properties": {
           "payload": {
             "$ref": "#/$defs/payloadViewRender"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.boolean_union"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadBoolean"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.boolean_difference"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadBoolean"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.boolean_intersect"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadBoolean"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.bevel"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadBevel"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.array"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadArray"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "object.apply_modifiers"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadApplyModifiers"
           }
         },
         "required": [
@@ -528,6 +666,130 @@
         }
       }
     },
+    "payloadBoolean": {
+      "description": "LM-016 boolean composition payload (mesh.boolean_union, mesh.boolean_difference, mesh.boolean_intersect). The bridge applies one BOOLEAN modifier per operand, removes the operand objects and saves; the target keeps its lm_object_id. An empty DIFFERENCE/INTERSECT result is legitimate geometry; numerical diagnostics are reported as numerical_failure errors.",
+      "type": "object",
+      "required": [
+        "scene_path",
+        "target_id",
+        "operand_ids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "target_id": {
+          "$ref": "#/$defs/token"
+        },
+        "operand_ids": {
+          "description": "Non-empty list of distinct object ids consumed by the boolean; must not contain the target id. Operands are removed from the scene on success.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/token"
+          }
+        },
+        "solver": {
+          "description": "Boolean solver; defaults to 'exact'. The bridge probes the running Blender build and reports capability_gap when the requested solver is unavailable.",
+          "enum": [
+            "exact",
+            "fast"
+          ]
+        }
+      }
+    },
+    "payloadBevel": {
+      "description": "LM-016 bevel payload (mesh.bevel): adds and applies a BEVEL modifier. 'weight' uses per-edge bevel weights (unset weights produce no visible change).",
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id",
+        "width_m",
+        "segments"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
+        },
+        "width_m": {
+          "$ref": "#/$defs/positiveNumber"
+        },
+        "segments": {
+          "description": "Bevel segments; at least 1.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "limit_method": {
+          "description": "Bevel limit method; defaults to 'angle'.",
+          "enum": [
+            "none",
+            "angle",
+            "weight"
+          ]
+        },
+        "angle_radians": {
+          "description": "Finite angle limit in radians, at least 0; defaults to 30 degrees (pi/6). Used when limit_method is 'angle'.",
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "payloadArray": {
+      "description": "LM-016 array-pattern payload (mesh.array): adds and applies an ARRAY modifier with a constant object-space offset. Relative and object offsets are out of scope.",
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id",
+        "count",
+        "offset_m"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
+        },
+        "count": {
+          "description": "Pattern instance count; at least 1 (1 is the identity pattern).",
+          "type": "integer",
+          "minimum": 1
+        },
+        "offset_m": {
+          "description": "Constant object-space offset between instances (meters).",
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "payloadApplyModifiers": {
+      "description": "LM-016 general modifier application (object.apply_modifiers): applies every live modifier on the object in stack order and records each. An empty stack is a successful no-op.",
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
+        }
+      }
+    },
     "payloadViewRender": {
       "description": "Deterministic inspection view render (LM-009; DESIGN.md 6.3). Read-only: the response's saved field is always false and the staged revision is never written. The launcher verifies the output file (existence, PNG validity, IHDR dimensions), strips Blender's volatile timing tEXt chunks and records image/revision hashes, so a missing or corrupt render can never be reported as a successful inspection. output_path and device are bridge wire extensions beyond the registry's standard view.render definition (view/width_px/height_px); LM-010 will map the core RenderRequest onto this payload.",
       "type": "object",
@@ -625,6 +887,12 @@
                 "object.transform",
                 "object.set_parent",
                 "object.join",
+                "mesh.boolean_union",
+                "mesh.boolean_difference",
+                "mesh.boolean_intersect",
+                "mesh.bevel",
+                "mesh.array",
+                "object.apply_modifiers",
                 "view.render"
               ]
             }
@@ -639,9 +907,11 @@
           "additionalProperties": false,
           "properties": {
             "category": {
-              "description": "invalid_input marks validated client errors (the scene was never mutated); anything else is a backend failure. The launcher maps invalid_input -> InvalidInput and everything else -> BackendFailure.",
+              "description": "invalid_input marks validated client errors and numerical_failure/capability_gap mark LM-016 difficult-input failures (the scene was never mutated or saved); anything else is a backend failure. The launcher maps invalid_input -> InvalidInput, capability_gap -> MissingCapability and everything else -> BackendFailure, preserving the detail (numerical diagnostics and capability descriptions ride in it).",
               "enum": [
                 "invalid_input",
+                "numerical_failure",
+                "capability_gap",
                 "backend_failure"
               ]
             },

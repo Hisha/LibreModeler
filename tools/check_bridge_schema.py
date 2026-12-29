@@ -139,6 +139,69 @@ VALID = [
         ),
     ),
     (
+        "mesh.boolean_union (default solver)",
+        req(
+            "mesh.boolean_union",
+            {"scene_path": SCENE, "target_id": "h", "operand_ids": ["b1", "b2"]},
+        ),
+    ),
+    (
+        "mesh.boolean_difference (explicit fast solver)",
+        req(
+            "mesh.boolean_difference",
+            {
+                "scene_path": SCENE,
+                "target_id": "h",
+                "operand_ids": ["hole"],
+                "solver": "fast",
+            },
+        ),
+    ),
+    (
+        "mesh.boolean_intersect",
+        req(
+            "mesh.boolean_intersect",
+            {"scene_path": SCENE, "target_id": "h", "operand_ids": ["c1"]},
+        ),
+    ),
+    (
+        "mesh.bevel (angle default)",
+        req(
+            "mesh.bevel",
+            {"scene_path": SCENE, "object_id": "h", "width_m": 0.002, "segments": 2},
+        ),
+    ),
+    (
+        "mesh.bevel (none, explicit angle)",
+        req(
+            "mesh.bevel",
+            {
+                "scene_path": SCENE,
+                "object_id": "h",
+                "width_m": 0.005,
+                "segments": 1,
+                "limit_method": "none",
+                "angle_radians": 0.7853981633974483,
+            },
+        ),
+    ),
+    (
+        "mesh.array",
+        req(
+            "mesh.array",
+            {
+                "scene_path": SCENE,
+                "object_id": "pin",
+                "count": 4,
+                "offset_m": [0.01, 0.0, 0.0],
+            },
+        ),
+    ),
+    (
+        "object.apply_modifiers",
+        req("object.apply_modifiers", {"scene_path": SCENE, "object_id": "h"}),
+    ),
+    (
         "view.render (front, cpu)",
         req(
             "view.render",
@@ -299,6 +362,110 @@ INVALID = [
             "object.join",
             {"scene_path": SCENE, "target_id": "c", "source_ids": ["a", "a"]},
         ),
+    ),
+    (
+        "boolean empty operand_ids",
+        req(
+            "mesh.boolean_union",
+            {"scene_path": SCENE, "target_id": "h", "operand_ids": []},
+        ),
+    ),
+    (
+        "boolean duplicate operand_ids",
+        req(
+            "mesh.boolean_difference",
+            {"scene_path": SCENE, "target_id": "h", "operand_ids": ["a", "a"]},
+        ),
+    ),
+    # (target_id appearing inside operand_ids is a cross-field rule the
+    # schema cannot express; the Rust builder and the bridge enforce it,
+    # as for object.join.)
+    (
+        "boolean unknown solver",
+        req(
+            "mesh.boolean_union",
+            {
+                "scene_path": SCENE,
+                "target_id": "h",
+                "operand_ids": ["a"],
+                "solver": "quantum",
+            },
+        ),
+    ),
+    (
+        "boolean unknown payload field",
+        req(
+            "mesh.boolean_union",
+            {
+                "scene_path": SCENE,
+                "target_id": "h",
+                "operand_ids": ["a"],
+                "surprise": True,
+            },
+        ),
+    ),
+    (
+        "bevel width zero",
+        req(
+            "mesh.bevel",
+            {"scene_path": SCENE, "object_id": "h", "width_m": 0.0, "segments": 2},
+        ),
+    ),
+    (
+        "bevel segments zero",
+        req(
+            "mesh.bevel",
+            {"scene_path": SCENE, "object_id": "h", "width_m": 0.002, "segments": 0},
+        ),
+    ),
+    (
+        "bevel unknown limit_method",
+        req(
+            "mesh.bevel",
+            {
+                "scene_path": SCENE,
+                "object_id": "h",
+                "width_m": 0.002,
+                "segments": 2,
+                "limit_method": "chamfer",
+            },
+        ),
+    ),
+    (
+        "bevel negative angle",
+        req(
+            "mesh.bevel",
+            {
+                "scene_path": SCENE,
+                "object_id": "h",
+                "width_m": 0.002,
+                "segments": 2,
+                "angle_radians": -0.1,
+            },
+        ),
+    ),
+    (
+        "array count zero",
+        req(
+            "mesh.array",
+            {
+                "scene_path": SCENE,
+                "object_id": "pin",
+                "count": 0,
+                "offset_m": [0.01, 0.0, 0.0],
+            },
+        ),
+    ),
+    (
+        "array offset with two components",
+        req(
+            "mesh.array",
+            {"scene_path": SCENE, "object_id": "pin", "count": 2, "offset_m": [0.01, 0.0]},
+        ),
+    ),
+    (
+        "apply_modifiers without object_id",
+        req("object.apply_modifiers", {"scene_path": SCENE}),
     ),
     (
         "scene operation without payload",
@@ -531,6 +698,60 @@ error_response = {
     "status": "error",
     "error": {"category": "invalid_input", "detail": "object_id 'c' already exists"},
 }
+boolean_response = {
+    "protocol_version": 1,
+    "request_id": "req-4",
+    "status": "ok",
+    # LM-016 boolean result: the target keeps its id, the operands are
+    # removed, and the applied modifier plus the topology change are
+    # recorded (requirement: record modifier application and topology
+    # changes).
+    "result": {
+        "operation": "mesh.boolean_difference",
+        "target_id": "housing",
+        "removed_operand_ids": ["hole"],
+        "modifier": {
+            "type": "BOOLEAN",
+            "boolean_operation": "DIFFERENCE",
+            "solver": "EXACT",
+        },
+        "topology": {
+            "vertices_before": 24,
+            "edges_before": 44,
+            "faces_before": 22,
+            "vertices_after": 56,
+            "edges_after": 92,
+            "faces_after": 38,
+        },
+        "scene_path": SCENE,
+        "saved": True,
+    },
+}
+numerical_failure_response = {
+    "protocol_version": 1,
+    "request_id": "req-5",
+    "status": "error",
+    # LM-016: difficult boolean input produced degenerate geometry; the
+    # detail carries the numerical diagnostics and the scene was never
+    # saved.
+    "error": {
+        "category": "numerical_failure",
+        "detail": "mesh.boolean_union produced 6 non-finite coordinate "
+        "component(s) on object 'housing'; the accepted revision was not saved",
+    },
+}
+capability_gap_response = {
+    "protocol_version": 1,
+    "request_id": "req-6",
+    "status": "error",
+    # LM-016: the running Blender build lacks the requested capability;
+    # the launcher maps this to a missing-capability error.
+    "error": {
+        "category": "capability_gap",
+        "detail": "boolean solver EXACT is not available in this Blender "
+        "build (available: FAST)",
+    },
+}
 bad_response = {
     "protocol_version": 1,
     "request_id": "req-1",
@@ -541,7 +762,10 @@ for label, response, should_pass in [
     ("ok response", ok_response, True),
     ("inspect ok response", inspect_response, True),
     ("view.render ok response", render_response, True),
+    ("boolean ok response", boolean_response, True),
     ("error response", error_response, True),
+    ("numerical_failure response", numerical_failure_response, True),
+    ("capability_gap response", capability_gap_response, True),
     ("error with unknown category", bad_response, False),
 ]:
     try:

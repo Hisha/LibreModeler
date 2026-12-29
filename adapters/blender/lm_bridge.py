@@ -37,7 +37,7 @@ or, on failure::
     {"protocol_version": 1, "request_id": "<id>", "status": "error",
      "error": {"category": "invalid_input", "detail": "..."}}
 
-Operations (LM-007, LM-008, LM-009; DESIGN.md 6.3, 7.2). Every scene operation takes a
+Operations (LM-007, LM-008, LM-009, LM-016; DESIGN.md 6.3, 7.2). Every scene operation takes a
 ``scene_path`` payload field: an absolute path to the staged native
 ``.blend`` file. The job loads that file when it exists and otherwise
 starts from a cleared (empty) scene; a successful mutation is saved back
@@ -73,6 +73,12 @@ SUPPORTED_OPERATIONS = (
     "object.transform",
     "object.set_parent",
     "object.join",
+    "mesh.boolean_union",
+    "mesh.boolean_difference",
+    "mesh.boolean_intersect",
+    "mesh.bevel",
+    "mesh.array",
+    "object.apply_modifiers",
     "view.render",
 )
 # Deterministic test-fixture generators (LM-008 acceptance criteria:
@@ -125,9 +131,28 @@ OBJECT_ID_PROPERTY = "lm_object_id"
 class InvalidInputError(ValueError):
     """Payload/semantic validation failure (reported as ``invalid_input``).
 
-    Anything raised from a handler that is *not* this class is treated as
-    a backend failure: the request was well-formed but the operation
-    could not run.
+    Anything raised from a handler that is *not* one of the classes below
+    is treated as a backend failure: the request was well-formed but the
+    operation could not run.
+    """
+
+
+class NumericalFailureError(RuntimeError):
+    """Difficult-input geometry failure (reported as ``numerical_failure``).
+
+    Raised when an operation ran to completion but produced degenerate or
+    non-finite geometry (an empty union result, non-finite vertex
+    coordinates, or a modifier-apply exception). The detail carries the
+    numerical diagnostics (LM-016); the accepted revision is never saved.
+    """
+
+
+class CapabilityGapError(RuntimeError):
+    """Requested feature unavailable in this Blender build (``capability_gap``).
+
+    Raised when the request is well-formed but the running Blender lacks
+    the capability it needs (for example a boolean solver missing from the
+    modifier RNA). The launcher maps this to a missing-capability error.
     """
 
 
@@ -1055,6 +1080,441 @@ def handle_object_join(payload):
     }
 
 
+# ---------------------------------------------------------------------------
+# Hard-surface composition operations (LM-016; DESIGN.md 7, 8.2, 10)
+# ---------------------------------------------------------------------------
+
+# Boolean modifier solver names accepted in payloads (lowercase wire
+# form), mapped to the Blender RNA identifiers to try, in preference
+# order. Blender 5.0 renamed the fast solver's RNA identifier from
+# FAST to FLOAT (blender/blender PR #141686), so the bridge resolves
+# the wire name against the identifiers the running build actually
+# exposes (probed below, before any mutation).
+SOLVER_CANDIDATES = {
+    "exact": ("EXACT",),
+    "fast": ("FLOAT", "FAST"),
+}
+
+# Bevel limit-method wire forms mapped to Blender's RNA identifiers.
+LIMIT_METHOD_NAMES = {"none": "NONE", "angle": "ANGLE", "weight": "WEIGHT"}
+
+# Default bevel angle limit (radians) when limit_method is "angle".
+DEFAULT_BEVEL_ANGLE_RADIANS = math.radians(30.0)
+
+# Wire operation name -> Blender boolean modifier operation.
+BOOLEAN_OPERATION_BY_NAME = {
+    "mesh.boolean_union": "UNION",
+    "mesh.boolean_difference": "DIFFERENCE",
+    "mesh.boolean_intersect": "INTERSECT",
+}
+
+
+def topology_counts(obj):
+    """Vertex/edge/face counts of a mesh object (LM-016 topology records)."""
+    mesh = obj.data
+    return {
+        "vertices": int(len(mesh.vertices)),
+        "edges": int(len(mesh.edges)),
+        "faces": int(len(mesh.polygons)),
+    }
+
+
+def topology_record(before, after):
+    """The LM-016 topology-change document for one mutation."""
+    return {
+        "vertices_before": before["vertices"],
+        "edges_before": before["edges"],
+        "faces_before": before["faces"],
+        "vertices_after": after["vertices"],
+        "edges_after": after["edges"],
+        "faces_after": after["faces"],
+    }
+
+
+def count_nonfinite_coordinates(obj):
+    """Non-finite components of the stored (object-space) vertex coordinates.
+
+    Mirrors the LM-008 measurement convention: the mesh data itself, so a
+    degenerate boolean result is diagnosable even when world bounds would
+    poison every axis (IEEE 754: a NaN times a zero matrix entry is NaN).
+    """
+    count = 0
+    for vertex in obj.data.vertices:
+        for component in vertex.co:
+            if not math.isfinite(component):
+                count += 1
+    return count
+
+
+def require_finite_topology_result(obj, context):
+    """Raises [`NumericalFailureError`] when `obj` has non-finite coordinates.
+
+    `context` names the operation and object for the diagnostic message.
+    """
+    count = count_nonfinite_coordinates(obj)
+    if count:
+        raise NumericalFailureError(
+            "%s produced %d non-finite coordinate component(s) on object '%s'; "
+            "the accepted revision was not saved" % (context, count, tracked_id(obj))
+        )
+
+
+def apply_modifier_to_object(obj, modifier_name):
+    """Applies one modifier on `obj` (made the active object) via ``bpy.ops``.
+
+    Any operator failure raises; callers translate it into a
+    [`NumericalFailureError`] with the numerical diagnostics.
+    """
+    import bpy
+
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    result = bpy.ops.object.modifier_apply(modifier=modifier_name)
+    if "FINISHED" not in result:
+        raise RuntimeError("modifier_apply returned %r" % (result,))
+    bpy.context.view_layer.update()
+
+
+def handle_mesh_boolean(payload, operation):
+    """Boolean union/difference/intersect (LM-016).
+
+    Applies one BOOLEAN modifier per operand to the target in operand
+    order (sequential application is equivalent to a single multi-operand
+    boolean), removes the operand objects, and saves the accepted
+    revision. The target keeps its ``lm_object_id`` (requirement: object
+    identity survives composition). All validation runs before the scene
+    is loaded; any failure leaves the file untouched.
+    """
+    require_payload(payload)
+    reject_unknown_keys(payload, ("scene_path", "target_id", "operand_ids", "solver"))
+    scene_path = require_scene_path(payload)
+    target_id = require_object_id(payload, "target_id")
+    operand_ids_raw = payload.get("operand_ids")
+    if not isinstance(operand_ids_raw, list) or not operand_ids_raw:
+        raise InvalidInputError("operand_ids must be a non-empty list of object ids")
+    operand_ids = []
+    for index, item in enumerate(operand_ids_raw):
+        if not isinstance(item, str) or not item:
+            raise InvalidInputError("operand_ids[%d] must be a non-empty string" % index)
+        operand_ids.append(validate_object_token(item, "operand_ids[%d]" % index))
+    if len(set(operand_ids)) != len(operand_ids):
+        raise InvalidInputError("operand_ids contains duplicate object ids")
+    if target_id in operand_ids:
+        raise InvalidInputError(
+            "target_id '%s' must not also appear in operand_ids" % target_id
+        )
+    solver_wire = payload.get("solver", "exact")
+    if not isinstance(solver_wire, str) or solver_wire not in SOLVER_CANDIDATES:
+        raise InvalidInputError("solver must be one of: exact, fast")
+
+    # Capability probe before any mutation: the running Blender build must
+    # expose a solver for the requested wire name (LM-016: expose capability
+    # gaps). The fast solver's RNA identifier differs across Blender
+    # series (FAST through 4.x, FLOAT from 5.0), so resolve against the
+    # identifiers this build actually lists.
+    import bpy
+
+    available = {
+        item.identifier
+        for item in bpy.types.BooleanModifier.bl_rna.properties["solver"].enum_items
+    }
+    solver = next(
+        (name for name in SOLVER_CANDIDATES[solver_wire] if name in available),
+        None,
+    )
+    if solver is None:
+        raise CapabilityGapError(
+            "boolean solver %r is not available in this Blender build "
+            "(available: %s)" % (solver_wire, ", ".join(sorted(available)) or "none")
+        )
+    boolean_operation = BOOLEAN_OPERATION_BY_NAME[operation]
+
+    load_scene(scene_path)
+    target = require_object(payload, "target_id")
+    if target.type != "MESH":
+        raise InvalidInputError(
+            "target_id '%s' must be a mesh (got %s)" % (target_id, target.type)
+        )
+    # Resolve every operand explicitly so the error names the first missing id.
+    operands = []
+    for object_id in operand_ids:
+        obj = find_object_by_id(object_id)
+        if obj is None:
+            raise InvalidInputError(
+                "operand_ids: object '%s' not found in scene" % object_id
+            )
+        if obj.type != "MESH":
+            raise InvalidInputError(
+                "operand_ids: object '%s' must be a mesh (got %s)" % (object_id, obj.type)
+            )
+        operands.append(obj)
+
+    before = topology_counts(target)
+    for operand in operands:
+        modifier = target.modifiers.new(type="BOOLEAN", name="lm_boolean")
+        modifier.operation = boolean_operation
+        modifier.solver = solver
+        modifier.object = operand
+        try:
+            apply_modifier_to_object(target, modifier.name)
+        except Exception as err:
+            raise NumericalFailureError(
+                "%s failed on target '%s' (solver %s, operand '%s', "
+                "vertices_before=%d faces_before=%d): %r"
+                % (
+                    operation,
+                    target_id,
+                    solver,
+                    tracked_id(operand),
+                    before["vertices"],
+                    before["faces"],
+                    err,
+                )
+            ) from err
+    after = topology_counts(target)
+
+    # Numerical diagnostics for difficult inputs (LM-016). An empty result
+    # for DIFFERENCE or INTERSECT is legitimate geometry (an operand can
+    # consume or miss the target entirely); for UNION the result must
+    # contain the non-empty target.
+    require_finite_topology_result(target, operation)
+    if (
+        operation == "mesh.boolean_union"
+        and before["vertices"] > 0
+        and after["vertices"] == 0
+    ):
+        raise NumericalFailureError(
+            "%s produced an empty result from a non-empty target '%s' "
+            "(vertices_before=%d); the accepted revision was not saved"
+            % (operation, target_id, before["vertices"])
+        )
+
+    # Success path: remove the operands, then save the accepted revision.
+    for operand in operands:
+        bpy.data.objects.remove(operand, do_unlink=True)
+    save_scene(scene_path)
+    return {
+        "operation": operation,
+        "target_id": target_id,
+        "removed_operand_ids": operand_ids,
+        "modifier": {
+            "type": "BOOLEAN",
+            "boolean_operation": boolean_operation,
+            "solver": solver,
+        },
+        "topology": topology_record(before, after),
+        "scene_path": scene_path,
+        "saved": True,
+    }
+
+
+def handle_mesh_bevel(payload):
+    """Adds and applies a BEVEL modifier (LM-016).
+
+    Precondition: the object exists and is a mesh. ``width_m`` must be
+    finite and greater than zero; ``segments`` at least 1. ``limit_method``
+    selects NONE/ANGLE/WEIGHT; ``angle_radians`` (finite, at least 0,
+    default 30 degrees) applies when the method is ANGLE; WEIGHT uses the
+    mesh's per-edge bevel weights (unset weights produce no visible change).
+    """
+    require_payload(payload)
+    reject_unknown_keys(
+        payload,
+        (
+            "scene_path",
+            "object_id",
+            "width_m",
+            "segments",
+            "limit_method",
+            "angle_radians",
+        ),
+    )
+    scene_path = require_scene_path(payload)
+    object_id = require_object_id(payload, "object_id")
+    width_m = require_finite_number(payload, "width_m", minimum=0.0, exclusive=True)
+    segments = require_int(payload, "segments", minimum=1)
+    limit_method = payload.get("limit_method", "angle")
+    if not isinstance(limit_method, str) or limit_method not in LIMIT_METHOD_NAMES:
+        raise InvalidInputError("limit_method must be one of: none, angle, weight")
+    angle_radians = DEFAULT_BEVEL_ANGLE_RADIANS
+    if "angle_radians" in payload:
+        angle_radians = require_finite_number(payload, "angle_radians", minimum=0.0)
+
+    load_scene(scene_path)
+    obj = require_object(payload, "object_id")
+    if obj.type != "MESH":
+        raise InvalidInputError(
+            "object_id '%s' must be a mesh to bevel (got %s)" % (object_id, obj.type)
+        )
+
+    before = topology_counts(obj)
+    modifier = obj.modifiers.new(type="BEVEL", name="lm_bevel")
+    modifier.width = width_m
+    modifier.segments = segments
+    modifier.limit_method = LIMIT_METHOD_NAMES[limit_method]
+    modifier.angle_limit = angle_radians
+    try:
+        apply_modifier_to_object(obj, modifier.name)
+    except Exception as err:
+        raise NumericalFailureError(
+            "mesh.bevel failed on object '%s' (width_m=%r segments=%d "
+            "limit_method=%s vertices_before=%d faces_before=%d): %r"
+            % (
+                object_id,
+                width_m,
+                segments,
+                limit_method,
+                before["vertices"],
+                before["faces"],
+                err,
+            )
+        ) from err
+    after = topology_counts(obj)
+    require_finite_topology_result(obj, "mesh.bevel")
+
+    save_scene(scene_path)
+    return {
+        "operation": "mesh.bevel",
+        "object_id": object_id,
+        "modifier": {
+            "type": "BEVEL",
+            "width_m": width_m,
+            "segments": segments,
+            "limit_method": limit_method,
+            "angle_radians": angle_radians,
+        },
+        "topology": topology_record(before, after),
+        "scene_path": scene_path,
+        "saved": True,
+    }
+
+
+def handle_mesh_array(payload):
+    """Adds and applies an ARRAY modifier producing a pattern (LM-016).
+
+    Precondition: the object exists and is a mesh. ``count`` instances at
+    a constant object-space ``offset_m`` per instance (relative and object
+    offsets are out of scope). ``count`` of 1 is the identity pattern.
+    """
+    require_payload(payload)
+    reject_unknown_keys(payload, ("scene_path", "object_id", "count", "offset_m"))
+    scene_path = require_scene_path(payload)
+    object_id = require_object_id(payload, "object_id")
+    count = require_int(payload, "count", minimum=1)
+    offset_m = require_vector(payload, "offset_m")
+
+    load_scene(scene_path)
+    obj = require_object(payload, "object_id")
+    if obj.type != "MESH":
+        raise InvalidInputError(
+            "object_id '%s' must be a mesh to array (got %s)" % (object_id, obj.type)
+        )
+
+    before = topology_counts(obj)
+    modifier = obj.modifiers.new(type="ARRAY", name="lm_array")
+    modifier.count = count
+    modifier.use_relative_offset = False
+    modifier.use_object_offset = False
+    # The constant offset only takes effect when its switch is on (the
+    # API default is off), so enable it explicitly.
+    modifier.use_constant_offset = True
+    modifier.constant_offset_displace = offset_m
+    try:
+        apply_modifier_to_object(obj, modifier.name)
+    except Exception as err:
+        raise NumericalFailureError(
+            "mesh.array failed on object '%s' (count=%d offset_m=%r "
+            "vertices_before=%d faces_before=%d): %r"
+            % (
+                object_id,
+                count,
+                offset_m,
+                before["vertices"],
+                before["faces"],
+                err,
+            )
+        ) from err
+    after = topology_counts(obj)
+    require_finite_topology_result(obj, "mesh.array")
+
+    save_scene(scene_path)
+    return {
+        "operation": "mesh.array",
+        "object_id": object_id,
+        "modifier": {
+            "type": "ARRAY",
+            "count": count,
+            "offset_m": offset_m,
+        },
+        "topology": topology_record(before, after),
+        "scene_path": scene_path,
+        "saved": True,
+    }
+
+
+def handle_object_apply_modifiers(payload):
+    """Applies every live modifier on a mesh object in stack order (LM-016).
+
+    Precondition: the object exists and is a mesh. This is the general
+    modifier-application hook: staged ``.blend`` files may carry modifiers
+    from any Blender workflow, and each application is recorded (name and
+    type) together with the topology change. An empty stack is a successful
+    no-op. The dedicated LM-016 operations bake their modifiers
+    immediately, so bridge-driven scenes normally reach here with no live
+    modifiers.
+    """
+    require_payload(payload)
+    reject_unknown_keys(payload, ("scene_path", "object_id"))
+    scene_path = require_scene_path(payload)
+    object_id = require_object_id(payload, "object_id")
+
+    load_scene(scene_path)
+    obj = require_object(payload, "object_id")
+    if obj.type != "MESH":
+        raise InvalidInputError(
+            "object_id '%s' must be a mesh to apply modifiers (got %s)"
+            % (object_id, obj.type)
+        )
+
+    before = topology_counts(obj)
+    applied = []
+    while obj.modifiers:
+        modifier = obj.modifiers[0]
+        name = modifier.name
+        modifier_type = modifier.type
+        try:
+            apply_modifier_to_object(obj, name)
+        except Exception as err:
+            raise NumericalFailureError(
+                "object.apply_modifiers failed on object '%s' at modifier %r "
+                "(type %s, %d of %d applied, vertices_before=%d faces_before=%d): %r"
+                % (
+                    object_id,
+                    name,
+                    modifier_type,
+                    len(applied),
+                    len(applied) + 1,
+                    before["vertices"],
+                    before["faces"],
+                    err,
+                )
+            ) from err
+        applied.append({"name": name, "type": modifier_type})
+    after = topology_counts(obj)
+    require_finite_topology_result(obj, "object.apply_modifiers")
+
+    save_scene(scene_path)
+    return {
+        "operation": "object.apply_modifiers",
+        "object_id": object_id,
+        "applied": applied,
+        "topology": topology_record(before, after),
+        "scene_path": scene_path,
+        "saved": True,
+    }
+
+
 def dispatch(operation, payload):
     if operation == "health":
         if payload is not None and not isinstance(payload, dict):
@@ -1074,6 +1534,18 @@ def dispatch(operation, payload):
         return handle_object_set_parent(payload)
     if operation == "object.join":
         return handle_object_join(payload)
+    if operation in (
+        "mesh.boolean_union",
+        "mesh.boolean_difference",
+        "mesh.boolean_intersect",
+    ):
+        return handle_mesh_boolean(payload, operation)
+    if operation == "mesh.bevel":
+        return handle_mesh_bevel(payload)
+    if operation == "mesh.array":
+        return handle_mesh_array(payload)
+    if operation == "object.apply_modifiers":
+        return handle_object_apply_modifiers(payload)
     if operation == "view.render":
         return handle_view_render(payload)
     # Unreachable: main() validates the operation against SUPPORTED_OPERATIONS.
@@ -1159,6 +1631,24 @@ def main(argv):
             error_response(request_id, "invalid_input", "invalid payload: %s" % (err,)),
         )
         print("lm_bridge: invalid payload: %s" % (err,), file=sys.stderr)
+        return 1
+    except NumericalFailureError as err:
+        # Difficult-input geometry failure (LM-016): the scene was never
+        # saved; the detail carries the numerical diagnostics.
+        write_response(
+            response_path,
+            error_response(request_id, "numerical_failure", "numerical failure: %s" % (err,)),
+        )
+        print("lm_bridge: numerical failure: %s" % (err,), file=sys.stderr)
+        return 1
+    except CapabilityGapError as err:
+        # Well-formed request, capability unavailable in this build
+        # (LM-016): the scene was never saved.
+        write_response(
+            response_path,
+            error_response(request_id, "capability_gap", "capability gap: %s" % (err,)),
+        )
+        print("lm_bridge: capability gap: %s" % (err,), file=sys.stderr)
         return 1
     except Exception as err:
         try:

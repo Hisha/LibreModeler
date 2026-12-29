@@ -42,7 +42,7 @@ pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 /// operations it accepts, and reports unsupported ones as structured
 /// errors. `health` is LM-006; the mesh/scene operations are LM-007;
 /// `mesh.create_fixture` and `mesh.inspect` are LM-008.
-pub const BRIDGE_OPERATIONS: [&str; 11] = [
+pub const BRIDGE_OPERATIONS: [&str; 17] = [
     "health",
     "scene.describe",
     "mesh.create_cylinder",
@@ -53,6 +53,12 @@ pub const BRIDGE_OPERATIONS: [&str; 11] = [
     "object.transform",
     "object.set_parent",
     "object.join",
+    "mesh.boolean_union",
+    "mesh.boolean_difference",
+    "mesh.boolean_intersect",
+    "mesh.bevel",
+    "mesh.array",
+    "object.apply_modifiers",
     "view.render",
 ];
 
@@ -411,6 +417,13 @@ fn map_bridge_error(error: Option<&BridgeError>) -> ContractError {
     match error {
         Some(error) => match error.category.as_str() {
             "invalid_input" => ContractError::invalid_field("bridge_request", error.detail.clone()),
+            // LM-016: a capability the running Blender build lacks maps
+            // to the typed missing-capability category; the detail (which
+            // capability, which build) is preserved.
+            "capability_gap" => ContractError::missing_capability(error.detail.clone()),
+            // LM-016: degenerate or non-finite geometry from a difficult
+            // input; the numerical diagnostics ride in the detail.
+            "numerical_failure" => ContractError::backend_failure("blender", error.detail.clone()),
             "backend_failure" => ContractError::backend_failure("blender", error.detail.clone()),
             other => ContractError::backend_failure(
                 "blender",
@@ -1178,5 +1191,51 @@ mod tests {
         assert_eq!(found, dir.join("blender"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_bridge_error_preserves_lm016_categories() {
+        // LM-016: a capability gap maps to the typed missing-capability
+        // category; the detail names the missing capability.
+        let error = map_bridge_error(Some(&BridgeError {
+            category: "capability_gap".to_string(),
+            detail: "boolean solver EXACT is not available".to_string(),
+        }));
+        assert_eq!(error.category(), ErrorCategory::MissingCapability);
+        assert!(error.to_string().contains("boolean solver EXACT"));
+
+        // LM-016: numerical failure maps to backend failure and keeps the
+        // numerical diagnostics in the detail.
+        let error = map_bridge_error(Some(&BridgeError {
+            category: "numerical_failure".to_string(),
+            detail: "mesh.boolean_union produced 6 non-finite coordinate component(s)".to_string(),
+        }));
+        assert_eq!(error.category(), ErrorCategory::BackendFailure);
+        assert!(error.to_string().contains("non-finite"));
+
+        // Existing categories keep their mappings.
+        let error = map_bridge_error(Some(&BridgeError {
+            category: "invalid_input".to_string(),
+            detail: "object_id 'c' not found".to_string(),
+        }));
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+
+        let error = map_bridge_error(Some(&BridgeError {
+            category: "backend_failure".to_string(),
+            detail: "join operator returned {'CANCELLED'}".to_string(),
+        }));
+        assert_eq!(error.category(), ErrorCategory::BackendFailure);
+
+        // Unknown categories are backend failures that name the category.
+        let error = map_bridge_error(Some(&BridgeError {
+            category: "weird".to_string(),
+            detail: "x".to_string(),
+        }));
+        assert_eq!(error.category(), ErrorCategory::BackendFailure);
+        assert!(error.to_string().contains("weird"));
+
+        // No error object at all.
+        let error = map_bridge_error(None);
+        assert_eq!(error.category(), ErrorCategory::BackendFailure);
     }
 }

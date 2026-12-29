@@ -60,6 +60,22 @@ pub const OP_TRANSFORM: &str = "object.transform";
 pub const OP_SET_PARENT: &str = "object.set_parent";
 /// Bridge operation name: join source objects into a target object.
 pub const OP_JOIN: &str = "object.join";
+/// Bridge operation name: boolean union of operands into a target
+/// (LM-016 hard-surface composition).
+pub const OP_BOOLEAN_UNION: &str = "mesh.boolean_union";
+/// Bridge operation name: boolean difference (operands subtracted from a
+/// target; LM-016 hard-surface composition).
+pub const OP_BOOLEAN_DIFFERENCE: &str = "mesh.boolean_difference";
+/// Bridge operation name: boolean intersection (LM-016 hard-surface
+/// composition).
+pub const OP_BOOLEAN_INTERSECT: &str = "mesh.boolean_intersect";
+/// Bridge operation name: bevel modifier application (LM-016).
+pub const OP_BEVEL: &str = "mesh.bevel";
+/// Bridge operation name: array pattern application (LM-016).
+pub const OP_ARRAY: &str = "mesh.array";
+/// Bridge operation name: apply an object's live modifier stack
+/// (LM-016 general modifier application).
+pub const OP_APPLY_MODIFIERS: &str = "object.apply_modifiers";
 /// Bridge operation name: create a deterministic test-fixture object
 /// (LM-008 acceptance fixtures: open and invalid mesh classes).
 pub const OP_CREATE_FIXTURE: &str = "mesh.create_fixture";
@@ -327,6 +343,259 @@ pub fn join_request(
                 .iter()
                 .map(ObjectId::as_str)
                 .collect::<Vec<_>>(),
+        })),
+    ))
+}
+
+/// Boolean composition kind for the LM-016 boolean operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BooleanOperation {
+    /// [`OP_BOOLEAN_UNION`]: merge the operands' volume into the target.
+    Union,
+    /// [`OP_BOOLEAN_DIFFERENCE`]: subtract the operands' volume from the
+    /// target.
+    Difference,
+    /// [`OP_BOOLEAN_INTERSECT`]: keep only the volume shared with the
+    /// operands.
+    Intersect,
+}
+
+impl BooleanOperation {
+    /// The bridge operation name for this kind.
+    #[must_use]
+    pub fn operation_name(self) -> &'static str {
+        match self {
+            Self::Union => OP_BOOLEAN_UNION,
+            Self::Difference => OP_BOOLEAN_DIFFERENCE,
+            Self::Intersect => OP_BOOLEAN_INTERSECT,
+        }
+    }
+}
+
+/// Boolean solver selection for LM-016 boolean operations.
+///
+/// Serialized as the bridge's lowercase wire form (`"exact"` / `"fast"`).
+/// The bridge probes the running Blender build for the solver's
+/// availability and reports a capability gap when it is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BooleanSolver {
+    /// Blender's exact solver (the bridge default).
+    Exact,
+    /// Blender's fast (approximate) solver.
+    Fast,
+}
+
+impl BooleanSolver {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Fast => "fast",
+        }
+    }
+}
+
+/// Bevel limit-method selection for `mesh.bevel` (LM-016).
+///
+/// Serialized as the bridge's lowercase wire form (`"none"` / `"angle"` /
+/// `"weight"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BevelLimitMethod {
+    /// Bevel every edge.
+    None,
+    /// Bevel edges whose adjacent faces exceed the angle limit.
+    Angle,
+    /// Bevel edges by their per-edge bevel weight.
+    Weight,
+}
+
+impl BevelLimitMethod {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Angle => "angle",
+            Self::Weight => "weight",
+        }
+    }
+}
+
+/// Validates that every component of a named vector argument is finite.
+fn finite_vector(field: &str, vector: Vector3) -> Result<(), ContractError> {
+    for (axis, value) in [("x", vector.x), ("y", vector.y), ("z", vector.z)] {
+        if !value.is_finite() {
+            return Err(ContractError::non_finite(format!("{field}.{axis}")));
+        }
+    }
+    Ok(())
+}
+
+/// Builds a validated LM-016 boolean request.
+///
+/// Preconditions enforced here (the bridge re-validates against the
+/// loaded scene): `operand_ids` is non-empty, contains no duplicates and
+/// excludes `target_id`; the scene path is absolute. Scene-state
+/// preconditions (target and operands exist and are meshes) and the
+/// solver capability probe are enforced by the bridge.
+///
+/// # Errors
+///
+/// [`ContractError::InvalidField`] when `operand_ids` is empty, contains
+/// duplicates or includes the target, or the scene path is not absolute.
+pub fn boolean_request(
+    operation: BooleanOperation,
+    scene_path: &Path,
+    target_id: &ObjectId,
+    operand_ids: &[ObjectId],
+    solver: Option<BooleanSolver>,
+) -> Result<BridgeRequest, ContractError> {
+    let scene = scene_path_string(scene_path)?;
+    if operand_ids.is_empty() {
+        return Err(ContractError::invalid_field(
+            "operand_ids",
+            "must not be empty",
+        ));
+    }
+    for (index, operand) in operand_ids.iter().enumerate() {
+        for previous in &operand_ids[..index] {
+            if operand == previous {
+                return Err(ContractError::invalid_field(
+                    "operand_ids",
+                    format!("contains duplicate id '{}'", operand.as_str()),
+                ));
+            }
+        }
+        if operand == target_id {
+            return Err(ContractError::invalid_field(
+                "operand_ids",
+                format!("must not contain target_id '{}'", target_id.as_str()),
+            ));
+        }
+    }
+    let mut payload = json!({
+        "scene_path": scene,
+        "target_id": target_id.as_str(),
+        "operand_ids": operand_ids
+            .iter()
+            .map(ObjectId::as_str)
+            .collect::<Vec<_>>(),
+    });
+    if let Some(solver) = solver {
+        payload["solver"] = json!(solver.wire());
+    }
+    Ok(BridgeRequest::new(
+        operation.operation_name(),
+        Some(payload),
+    ))
+}
+
+/// Builds a validated `mesh.bevel` request (LM-016).
+///
+/// Preconditions enforced here (the bridge re-validates against the
+/// loaded scene): `width_m` is finite and greater than zero, `segments`
+/// is at least 1, `angle_radians` (when present) is finite and at least
+/// 0, and the scene path is absolute. The target object must exist and
+/// be a mesh; the bridge enforces that.
+///
+/// # Errors
+///
+/// [`ContractError::NonFiniteNumber`] for non-finite dimensions or
+/// angles, [`ContractError::InvalidField`] for out-of-range values or a
+/// non-absolute scene path.
+pub fn bevel_request(
+    scene_path: &Path,
+    object_id: &ObjectId,
+    width_m: f64,
+    segments: u32,
+    limit_method: BevelLimitMethod,
+    angle_radians: Option<f64>,
+) -> Result<BridgeRequest, ContractError> {
+    let scene = scene_path_string(scene_path)?;
+    let width_m = positive_number("width_m", width_m)?;
+    if segments < 1 {
+        return Err(ContractError::invalid_field(
+            "segments",
+            format!("must be at least 1, got {segments}"),
+        ));
+    }
+    if let Some(angle) = angle_radians {
+        if !angle.is_finite() {
+            return Err(ContractError::non_finite("angle_radians"));
+        }
+        if angle < 0.0 {
+            return Err(ContractError::invalid_field(
+                "angle_radians",
+                format!("must be at least 0, got {angle}"),
+            ));
+        }
+    }
+    let mut payload = json!({
+        "scene_path": scene,
+        "object_id": object_id.as_str(),
+        "width_m": width_m,
+        "segments": segments,
+        "limit_method": limit_method.wire(),
+    });
+    if let Some(angle) = angle_radians {
+        payload["angle_radians"] = json!(angle);
+    }
+    Ok(BridgeRequest::new(OP_BEVEL, Some(payload)))
+}
+
+/// Builds a validated `mesh.array` request (LM-016).
+///
+/// `offset_m` is the constant object-space offset between instances;
+/// `count` of 1 is the identity pattern. Relative and object offsets are
+/// out of scope (the bridge documents the same limitation).
+///
+/// # Errors
+///
+/// [`ContractError::InvalidField`] when `count` is below 1 or the scene
+/// path is not absolute; [`ContractError::NonFiniteNumber`] when a
+/// component of `offset_m` is not finite.
+pub fn array_request(
+    scene_path: &Path,
+    object_id: &ObjectId,
+    count: u32,
+    offset_m: Vector3,
+) -> Result<BridgeRequest, ContractError> {
+    let scene = scene_path_string(scene_path)?;
+    if count < 1 {
+        return Err(ContractError::invalid_field(
+            "count",
+            format!("must be at least 1, got {count}"),
+        ));
+    }
+    finite_vector("offset_m", offset_m)?;
+    Ok(BridgeRequest::new(
+        OP_ARRAY,
+        Some(json!({
+            "scene_path": scene,
+            "object_id": object_id.as_str(),
+            "count": count,
+            "offset_m": [offset_m.x, offset_m.y, offset_m.z],
+        })),
+    ))
+}
+
+/// Builds a validated `object.apply_modifiers` request (LM-016).
+///
+/// The bridge applies every live modifier on the object in stack order
+/// and records each application; an empty stack is a successful no-op.
+///
+/// # Errors
+///
+/// [`ContractError::InvalidField`] when the scene path is not absolute.
+pub fn apply_modifiers_request(
+    scene_path: &Path,
+    object_id: &ObjectId,
+) -> Result<BridgeRequest, ContractError> {
+    let scene = scene_path_string(scene_path)?;
+    Ok(BridgeRequest::new(
+        OP_APPLY_MODIFIERS,
+        Some(json!({
+            "scene_path": scene,
+            "object_id": object_id.as_str(),
         })),
     ))
 }
@@ -947,6 +1216,149 @@ pub struct JoinResult {
     pub saved: bool,
 }
 
+/// Topology-change record for LM-016 operations (requirement: record
+/// modifier application and topology changes).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TopologyChange {
+    /// Vertex count before the mutation.
+    pub vertices_before: u64,
+    /// Edge count before the mutation.
+    pub edges_before: u64,
+    /// Face count before the mutation.
+    pub faces_before: u64,
+    /// Vertex count after the mutation.
+    pub vertices_after: u64,
+    /// Edge count after the mutation.
+    pub edges_after: u64,
+    /// Face count after the mutation.
+    pub faces_after: u64,
+}
+
+/// The applied boolean modifier record of a LM-016 boolean result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BooleanModifierRecord {
+    /// Always `"BOOLEAN"`.
+    pub r#type: String,
+    /// `"UNION"`, `"DIFFERENCE"` or `"INTERSECT"` (Blender RNA form).
+    pub boolean_operation: String,
+    /// `"EXACT"` or `"FAST"` (Blender RNA form).
+    pub solver: String,
+}
+
+/// Typed result of the LM-016 boolean operations.
+///
+/// The target object (and its stable id) survives; the operand objects
+/// are removed from the scene. An empty result for DIFFERENCE or
+/// INTERSECT is legitimate geometry, not a failure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BooleanResult {
+    /// Operation echo (`mesh.boolean_union`, `mesh.boolean_difference`
+    /// or `mesh.boolean_intersect`).
+    pub operation: String,
+    /// Stable id of the surviving target object.
+    pub target_id: String,
+    /// Stable ids of the removed operand objects.
+    pub removed_operand_ids: Vec<String>,
+    /// The applied boolean modifier.
+    pub modifier: BooleanModifierRecord,
+    /// Topology change of the target.
+    pub topology: TopologyChange,
+    /// The staged scene path saved with the new revision.
+    pub scene_path: String,
+    /// Whether the accepted revision was saved.
+    pub saved: bool,
+}
+
+/// The applied bevel modifier record of a `mesh.bevel` result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BevelModifierRecord {
+    /// Always `"BEVEL"`.
+    pub r#type: String,
+    /// Bevel width in meters.
+    pub width_m: f64,
+    /// Number of bevel segments.
+    pub segments: u32,
+    /// `"none"`, `"angle"` or `"weight"` (bridge wire form).
+    pub limit_method: String,
+    /// Effective angle limit in radians (used when the method is
+    /// `"angle"`).
+    pub angle_radians: f64,
+}
+
+/// Typed result of `mesh.bevel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BevelResult {
+    /// Operation echo (`mesh.bevel`).
+    pub operation: String,
+    /// Stable id of the beveled object.
+    pub object_id: String,
+    /// The applied bevel modifier.
+    pub modifier: BevelModifierRecord,
+    /// Topology change of the object.
+    pub topology: TopologyChange,
+    /// The staged scene path saved with the new revision.
+    pub scene_path: String,
+    /// Whether the accepted revision was saved.
+    pub saved: bool,
+}
+
+/// The applied array modifier record of a `mesh.array` result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArrayModifierRecord {
+    /// Always `"ARRAY"`.
+    pub r#type: String,
+    /// Number of pattern instances.
+    pub count: u32,
+    /// Constant object-space offset per instance (meters).
+    pub offset_m: [f64; 3],
+}
+
+/// Typed result of `mesh.array`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArrayResult {
+    /// Operation echo (`mesh.array`).
+    pub operation: String,
+    /// Stable id of the arrayed object.
+    pub object_id: String,
+    /// The applied array modifier.
+    pub modifier: ArrayModifierRecord,
+    /// Topology change of the object.
+    pub topology: TopologyChange,
+    /// The staged scene path saved with the new revision.
+    pub scene_path: String,
+    /// Whether the accepted revision was saved.
+    pub saved: bool,
+}
+
+/// One applied modifier record of an `object.apply_modifiers` result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppliedModifierRecord {
+    /// Modifier name at application time.
+    pub name: String,
+    /// Modifier type in Blender RNA form (e.g. `"SOLIDIFY"`).
+    pub r#type: String,
+}
+
+/// Typed result of `object.apply_modifiers` (LM-016).
+///
+/// `applied` lists every modifier applied from the object's stack, in
+/// stack order; an empty stack produces a successful empty record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyModifiersResult {
+    /// Operation echo (`object.apply_modifiers`).
+    pub operation: String,
+    /// Stable id of the object whose stack was applied.
+    pub object_id: String,
+    /// The applied modifiers, in stack order.
+    pub applied: Vec<AppliedModifierRecord>,
+    /// Topology change of the object across the whole application.
+    pub topology: TopologyChange,
+    /// The staged scene path saved with the new revision.
+    pub scene_path: String,
+    /// Whether the accepted revision was saved.
+    pub saved: bool,
+}
+
 /// Typed result of `mesh.create_fixture` (LM-008).
 ///
 /// Deliberately carries no `dimensions_m`: a fixture's dimensions are
@@ -997,27 +1409,31 @@ fn parse_result<T: DeserializeOwned>(
     response: &BridgeResponse,
     expected_operation: &str,
 ) -> Result<T, ContractError> {
+    parse_result_any(response, &[expected_operation])
+}
+
+/// Like [`parse_result`], but accepts any of several expected operation
+/// echoes (LM-016: the three boolean operations share one result schema).
+fn parse_result_any<T: DeserializeOwned>(
+    response: &BridgeResponse,
+    expected_operations: &[&str],
+) -> Result<T, ContractError> {
+    let expected = expected_operations.join("` or `");
     let value = response.result.as_ref().ok_or_else(|| {
-        ContractError::backend_failure(
-            "blender",
-            format!("{expected_operation} response without a result"),
-        )
+        ContractError::backend_failure("blender", format!("{expected} response without a result"))
     })?;
-    if value.get("operation").and_then(Value::as_str) != Some(expected_operation) {
-        let found = value
-            .get("operation")
-            .map(Value::to_string)
+    let found = value.get("operation").and_then(Value::as_str);
+    if found.is_none_or(|found| !expected_operations.contains(&found)) {
+        let found = found
+            .map(|found| found.to_string())
             .unwrap_or_else(|| "missing".to_owned());
         return Err(ContractError::backend_failure(
             "blender",
-            format!("{expected_operation} result has an unexpected operation field: {found}"),
+            format!("{expected} result has an unexpected operation field: {found}"),
         ));
     }
     serde_json::from_value::<T>(value.clone()).map_err(|error| {
-        ContractError::backend_failure(
-            "blender",
-            format!("malformed {expected_operation} result: {error}"),
-        )
+        ContractError::backend_failure("blender", format!("malformed {expected} result: {error}"))
     })
 }
 
@@ -1090,6 +1506,56 @@ pub fn set_parent_result(response: &BridgeResponse) -> Result<ParentResult, Cont
 /// typed join schema.
 pub fn join_result(response: &BridgeResponse) -> Result<JoinResult, ContractError> {
     parse_result(response, OP_JOIN)
+}
+
+/// Parses an LM-016 boolean result (any of the three boolean operations).
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response does not match the
+/// typed boolean schema or its operation echo is not one of the boolean
+/// operations.
+pub fn boolean_result(response: &BridgeResponse) -> Result<BooleanResult, ContractError> {
+    parse_result_any(
+        response,
+        &[
+            OP_BOOLEAN_UNION,
+            OP_BOOLEAN_DIFFERENCE,
+            OP_BOOLEAN_INTERSECT,
+        ],
+    )
+}
+
+/// Parses a `mesh.bevel` result.
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response does not match the
+/// typed bevel schema.
+pub fn bevel_result(response: &BridgeResponse) -> Result<BevelResult, ContractError> {
+    parse_result(response, OP_BEVEL)
+}
+
+/// Parses a `mesh.array` result.
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response does not match the
+/// typed array schema.
+pub fn array_result(response: &BridgeResponse) -> Result<ArrayResult, ContractError> {
+    parse_result(response, OP_ARRAY)
+}
+
+/// Parses an `object.apply_modifiers` result.
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response does not match the
+/// typed apply-modifiers schema.
+pub fn apply_modifiers_result(
+    response: &BridgeResponse,
+) -> Result<ApplyModifiersResult, ContractError> {
+    parse_result(response, OP_APPLY_MODIFIERS)
 }
 
 /// Parses a `mesh.create_fixture` result.
@@ -2414,5 +2880,320 @@ mod tests {
         assert!(error.to_string().contains("7x7"), "{error}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -------------------------------------------------------------------------
+    // LM-016 hard-surface operation builders and result parsers
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn boolean_builder_validates_operands_and_solver() {
+        let scene = scene();
+        let target = object_id("housing");
+        let operands = [object_id("b1"), object_id("b2")];
+
+        // Default payload carries no solver key; the bridge defaults to exact.
+        let request = boolean_request(BooleanOperation::Union, &scene, &target, &operands, None)
+            .expect("valid args");
+        assert_eq!(request.operation, OP_BOOLEAN_UNION);
+        let payload = request.payload.expect("payload");
+        assert_eq!(payload["target_id"], "housing");
+        assert_eq!(payload["operand_ids"], json!(["b1", "b2"]));
+        assert!(payload.get("solver").is_none());
+
+        let request = boolean_request(
+            BooleanOperation::Difference,
+            &scene,
+            &target,
+            &operands,
+            Some(BooleanSolver::Fast),
+        )
+        .expect("valid args");
+        assert_eq!(request.operation, OP_BOOLEAN_DIFFERENCE);
+        assert_eq!(request.payload.expect("payload")["solver"], "fast");
+
+        let request = boolean_request(
+            BooleanOperation::Intersect,
+            &scene,
+            &target,
+            &operands,
+            Some(BooleanSolver::Exact),
+        )
+        .expect("valid args");
+        assert_eq!(request.operation, OP_BOOLEAN_INTERSECT);
+        assert_eq!(request.payload.expect("payload")["solver"], "exact");
+
+        // Empty operand list.
+        let error =
+            boolean_request(BooleanOperation::Union, &scene, &target, &[], None).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("operand_ids"));
+
+        // Duplicate operands.
+        let error = boolean_request(
+            BooleanOperation::Union,
+            &scene,
+            &target,
+            &[object_id("b1"), object_id("b1")],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("duplicate"));
+
+        // Target among operands.
+        let error = boolean_request(
+            BooleanOperation::Union,
+            &scene,
+            &target,
+            &[object_id("housing")],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("target_id"));
+
+        // Relative scene path.
+        let error = boolean_request(
+            BooleanOperation::Union,
+            Path::new("relative.blend"),
+            &target,
+            &operands,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+    }
+
+    #[test]
+    fn bevel_builder_validates_parameters() {
+        let scene = scene();
+        let id = object_id("housing");
+
+        let request =
+            bevel_request(&scene, &id, 0.002, 2, BevelLimitMethod::Angle, None).expect("valid");
+        let payload = request.payload.expect("payload");
+        assert_eq!(request.operation, OP_BEVEL);
+        assert_eq!(payload["width_m"], 0.002);
+        assert_eq!(payload["segments"], 2);
+        assert_eq!(payload["limit_method"], "angle");
+        assert!(payload.get("angle_radians").is_none());
+
+        let request = bevel_request(
+            &scene,
+            &id,
+            0.005,
+            1,
+            BevelLimitMethod::None,
+            Some(std::f64::consts::FRAC_PI_4),
+        )
+        .expect("valid");
+        let payload = request.payload.expect("payload");
+        assert_eq!(request.operation, OP_BEVEL);
+        assert_eq!(payload["limit_method"], "none");
+        assert!(payload["angle_radians"].is_f64());
+
+        for width in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let error =
+                bevel_request(&scene, &id, width, 2, BevelLimitMethod::Angle, None).unwrap_err();
+            assert_eq!(error.category(), ErrorCategory::InvalidInput);
+            assert!(error.to_string().contains("width_m"));
+        }
+        let error =
+            bevel_request(&scene, &id, 0.002, 0, BevelLimitMethod::Angle, None).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("segments"));
+        let error =
+            bevel_request(&scene, &id, 0.002, 2, BevelLimitMethod::Angle, Some(-0.1)).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("angle_radians"));
+        let error = bevel_request(
+            &scene,
+            &id,
+            0.002,
+            2,
+            BevelLimitMethod::Angle,
+            Some(f64::NAN),
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+    }
+
+    #[test]
+    fn array_builder_validates_count_and_offset() {
+        let scene = scene();
+        let id = object_id("pin");
+        let offset = Vector3::try_new(0.01, 0.0, 0.0).unwrap();
+
+        let request = array_request(&scene, &id, 4, offset).expect("valid");
+        let payload = request.payload.expect("payload");
+        assert_eq!(request.operation, OP_ARRAY);
+        assert_eq!(payload["count"], 4);
+        assert_eq!(payload["offset_m"], json!([0.01, 0.0, 0.0]));
+
+        // count 1 is the identity pattern and stays valid.
+        assert!(array_request(&scene, &id, 1, offset).is_ok());
+
+        let error = array_request(&scene, &id, 0, offset).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("count"));
+
+        let bad = Vector3 {
+            x: f64::NAN,
+            ..offset
+        };
+        let error = array_request(&scene, &id, 2, bad).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("offset_m"));
+    }
+
+    #[test]
+    fn apply_modifiers_builder_builds_minimal_payload() {
+        let scene = scene();
+        let id = object_id("housing");
+        let request = apply_modifiers_request(&scene, &id).expect("valid");
+        assert_eq!(request.operation, OP_APPLY_MODIFIERS);
+        let payload = request.payload.expect("payload");
+        assert_eq!(payload["object_id"], "housing");
+        assert_eq!(payload["scene_path"], "/tmp/lm007-unit/scene.blend");
+
+        let error = apply_modifiers_request(Path::new("relative.blend"), &id).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+    }
+
+    fn boolean_document(operation: &str) -> Value {
+        json!({
+            "operation": operation,
+            "target_id": "housing",
+            "removed_operand_ids": ["b1"],
+            "modifier": {
+                "type": "BOOLEAN",
+                "boolean_operation": if operation == "mesh.boolean_union" { "UNION" } else { "DIFFERENCE" },
+                "solver": "EXACT",
+            },
+            "topology": {
+                "vertices_before": 8, "edges_before": 12, "faces_before": 6,
+                "vertices_after": 16, "edges_after": 28, "faces_after": 14,
+            },
+            "scene_path": "/tmp/lm007-unit/scene.blend",
+            "saved": true,
+        })
+    }
+
+    #[test]
+    fn boolean_result_parses_all_three_operations() {
+        for (operation, modifier_operation) in [
+            (OP_BOOLEAN_UNION, "UNION"),
+            (OP_BOOLEAN_DIFFERENCE, "DIFFERENCE"),
+            (OP_BOOLEAN_INTERSECT, "INTERSECT"),
+        ] {
+            let mut document = boolean_document(operation);
+            document["modifier"]["boolean_operation"] = json!(modifier_operation);
+            let parsed = boolean_result(&response_with(document)).expect("parses");
+            assert_eq!(parsed.operation, operation);
+            assert_eq!(parsed.target_id, "housing");
+            assert_eq!(parsed.removed_operand_ids, vec!["b1".to_string()]);
+            assert_eq!(parsed.modifier.r#type, "BOOLEAN");
+            assert_eq!(parsed.modifier.boolean_operation, modifier_operation);
+            assert_eq!(parsed.modifier.solver, "EXACT");
+            assert_eq!(parsed.topology.vertices_before, 8);
+            assert_eq!(parsed.topology.faces_after, 14);
+            assert!(parsed.saved);
+        }
+
+        // A non-boolean echo is rejected.
+        let wrong = response_with(json!({
+            "operation": "object.join", "target_id": "housing",
+            "removed_operand_ids": [], "saved": true
+        }));
+        assert_eq!(
+            boolean_result(&wrong).unwrap_err().category(),
+            ErrorCategory::BackendFailure
+        );
+    }
+
+    #[test]
+    fn bevel_and_array_results_parse_typed_records() {
+        let bevel = response_with(json!({
+            "operation": "mesh.bevel",
+            "object_id": "housing",
+            "modifier": {
+                "type": "BEVEL", "width_m": 0.002, "segments": 2,
+                "limit_method": "angle", "angle_radians": 0.5235987755982988,
+            },
+            "topology": {
+                "vertices_before": 8, "edges_before": 12, "faces_before": 6,
+                "vertices_after": 24, "edges_after": 36, "faces_after": 14,
+            },
+            "scene_path": "/tmp/lm007-unit/scene.blend",
+            "saved": true,
+        }));
+        let parsed = bevel_result(&bevel).expect("parses");
+        assert_eq!(parsed.modifier.width_m, 0.002);
+        assert_eq!(parsed.modifier.segments, 2);
+        assert_eq!(parsed.modifier.limit_method, "angle");
+        assert_eq!(parsed.topology.vertices_after, 24);
+
+        let array = response_with(json!({
+            "operation": "mesh.array",
+            "object_id": "pin",
+            "modifier": {"type": "ARRAY", "count": 4, "offset_m": [0.01, 0.0, 0.0]},
+            "topology": {
+                "vertices_before": 64, "edges_before": 128, "faces_before": 66,
+                "vertices_after": 256, "edges_after": 512, "faces_after": 264,
+            },
+            "scene_path": "/tmp/lm007-unit/scene.blend",
+            "saved": true,
+        }));
+        let parsed = array_result(&array).expect("parses");
+        assert_eq!(parsed.modifier.count, 4);
+        assert_eq!(parsed.modifier.offset_m, [0.01, 0.0, 0.0]);
+        assert_eq!(parsed.topology.faces_after, 264);
+
+        // Malformed bodies are rejected.
+        let malformed = response_with(json!({
+            "operation": "mesh.bevel", "object_id": "housing",
+            "modifier": {"type": "BEVEL"}, "saved": true
+        }));
+        assert!(bevel_result(&malformed).is_err());
+    }
+
+    #[test]
+    fn apply_modifiers_result_parses_stack_records() {
+        let document = response_with(json!({
+            "operation": "object.apply_modifiers",
+            "object_id": "housing",
+            "applied": [
+                {"name": "lm_array", "type": "ARRAY"},
+                {"name": "Solidify", "type": "SOLIDIFY"},
+            ],
+            "topology": {
+                "vertices_before": 8, "edges_before": 12, "faces_before": 6,
+                "vertices_after": 16, "edges_after": 24, "faces_after": 12,
+            },
+            "scene_path": "/tmp/lm007-unit/scene.blend",
+            "saved": true,
+        }));
+        let parsed = apply_modifiers_result(&document).expect("parses");
+        assert_eq!(parsed.applied.len(), 2);
+        assert_eq!(parsed.applied[0].name, "lm_array");
+        assert_eq!(parsed.applied[1].r#type, "SOLIDIFY");
+        assert_eq!(parsed.topology.faces_before, 6);
+
+        // An empty stack is a valid empty record.
+        let empty = response_with(json!({
+            "operation": "object.apply_modifiers",
+            "object_id": "housing",
+            "applied": [],
+            "topology": {
+                "vertices_before": 8, "edges_before": 12, "faces_before": 6,
+                "vertices_after": 8, "edges_after": 12, "faces_after": 6,
+            },
+            "scene_path": "/tmp/lm007-unit/scene.blend",
+            "saved": true,
+        }));
+        let parsed = apply_modifiers_result(&empty).expect("parses");
+        assert!(parsed.applied.is_empty());
+        assert_eq!(parsed.topology.vertices_after, 8);
     }
 }
