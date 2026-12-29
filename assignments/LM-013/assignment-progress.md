@@ -1,6 +1,6 @@
 # LM-013 — Progress
 
-**Status**  In progress
+**Status**  Complete
 
 ## Baseline
 
@@ -127,7 +127,7 @@ execution-loop wiring is explicitly out of scope here.
 | A003 | Acceptance criteria | A mock planner produces a valid plan and a malformed response fails safely | Integration tests over the std TcpListener mock server with the real adapter | Valid proposal JSON → `Planned` with registry-validated steps; malformed JSON / schema violations / empty steps → `Rejected` with structured reasons, no plan, no panic | 11 full-stack tests over the std TcpListener mock server with the real `OpenAiCompatibleAdapter`: valid 2-step proposal → `Planned` (registry-validated steps, service-assigned expected revisions, deterministic execution order, one request on the wire, no `response_format` attached); free text / unknown top-level key / unknown operation / invalid arguments / cycle / `length` finish → `Rejected` with structured reasons and no plan; clarification → `NeedsClarification`; provider 500 → `PlanningError::Provider(Server)`; text-only adapter + declared images → `PlanningError::ImagesWithoutImageInput` with zero requests sent; image bytes verified on the wire as an exact data URL with labels | `02-test-workspace.log` (`planning_service.rs`: 11 tests) | COMPLETE |
 | D001 | Deliverable | `assignment-progress.md` maintained throughout | Inspection | Register updated with plans, actual results, decisions, limitations and handoff | this file | — | COMPLETE |
 | D002 | Deliverable | Evidence saved under `assignments/LM-013/evidence/`; no credentials recorded | Inspection | Numbered logs ending `exit=N`; fixture artifacts for the live run; grep for credential-like strings clean; evidence dir git-ignored (only `.gitkeep` tracked) | Logs `00`–`07` + `artifacts/plan.json` saved; every log ends `exit=0`; git grep for endpoint/credential strings clean in source (endpoint IP appears only in progress registers per LM-011 precedent — environment baseline documentation, no credential exists); `planning_live.rs` reads configuration exclusively via `ProviderConfig::from_env`; evidence dir git-ignored (`git check-ignore` confirmed; only `.gitkeep` tracked) | `06-scope-boundary.log`, `07-config-hygiene.log` | COMPLETE |
-| D003 | Deliverable | Work committed and pushed; CI checked | Inspection | Commits pushed to `origin/main` (authorized); CI green on implementation SHA | pending — implementation commit then CI watch, then close-out commit citing the CI run id | — | PENDING |
+| D003 | Deliverable | Work committed and pushed; CI checked | Inspection | Commits pushed to `origin/main` (authorized); CI green on implementation SHA | Implementation commit `015d54d` pushed to `origin/main`; CI run 52517445876 **success** (fmt ✓, clippy ✓, build ✓, test ✓ — 36 s; CI clippy introduced no new lints, first run passed); close-out commit cites this run id | `08-ci.log` | COMPLETE |
 
 ## Work sequence
 
@@ -153,7 +153,7 @@ execution-loop wiring is explicitly out of scope here.
       revision-pinning rule, acceptance-criterion map, limitations).
 - [x] Run fmt/clippy/test + assignment-pack verifier; capture evidence
       `00`–`07` (all exit 0).
-- [ ] Close the register (Complete) with CI run ids; two-commit
+- [x] Close the register (Complete) with CI run ids; two-commit
       close-out; report and stop.
 
 ## Decisions and limitations
@@ -196,6 +196,15 @@ execution-loop wiring is explicitly out of scope here.
 
 ## Handoff
 
-Read `assignment.md` and this register's design decisions before
-continuing. Update this file throughout the task, especially before
-context compaction or stopping.
+Read `assignment.md` and this register. LM-013 is implemented, tested
+(62 core unit + 17 storage + 11 fixture + 11 full-stack mock-server tests,
+plus an opt-in live smoke test that passed against the owner-provided
+endpoint), documented (`docs/planning.md`), committed (`015d54d`) and
+CI-green (run 52517445876). The planning contract
+(`libremodeler_core::plan`) is ready for orchestration: LM-014 may wire
+`PlanningService` into the run state machine — plans are documents with a
+deterministic `execution_order()`, rejections are structured, and
+`Plan::check_revision_consistency` is the resume gate (DESIGN.md 5.3).
+The execute/inspect/correct loop, clarification delivery to the user and
+any multi-agent scheduling are LM-014+ scope. Do not start LM-014 without
+an explicit instruction.
