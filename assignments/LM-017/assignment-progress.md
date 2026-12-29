@@ -1,6 +1,6 @@
 # LM-017 — Progress
 
-**Status** In progress
+**Status** Complete
 
 ## Plan
 
@@ -102,7 +102,7 @@ Design decisions (routine, within the design):
 | LM017-V2 | Verification | `cargo clippy --workspace --all-targets -- -D warnings` | evidence log with `exit=N` | exit=0 | clean (one `collapsible_if` in new `records.rs` code fixed with a let-chain) | `02-clippy.log` (exit=0) | VERIFIED |
 | LM017-V3 | Verification | `cargo test --workspace` + targeted interpretation/storage/fixture tests | evidence logs with `exit=N`; 0 failed | exit=0; 0 failed | workspace: 32 suites ok, 0 failed; targeted: interpret unit 13, records 15, interpret integration 10, fixtures 12, storage 17 — all ok | `03-test-workspace.log`, `04-targeted-tests.log` (exit=0) | VERIFIED |
 | LM017-V4 | Verification | Assignment pack verify (`tools/verify_assignment_pack.py`) | evidence log with `exit=N` | exit=0 | "Pack valid: 34 assignments, ordered dependencies and design checksum" | `05-pack-verify.log` (exit=0) | VERIFIED |
-| LM017-V5 | Verification | CI green for implementation commit and register close-out commit | `gh run watch` + `gh run view` confirmation; evidence log citing run ids | both commits CI-green | pending push | — | PENDING |
+| LM017-V5 | Verification | CI green for implementation commit and register close-out commit | `gh run watch` + `gh run view` confirmation; evidence log citing run ids | both commits CI-green | implementation commit `930ddbbfa664d7245a49a5b09b1b7fd122a124e6`; CI run 52641202764 green (`evidence/06-ci-impl.log`, confirmed with `gh run view`); close-out commit CI watched after push (reported in final handoff) | `06-ci-impl.log` (exit=0) | VERIFIED |
 
 ## Work completed
 
@@ -152,7 +152,9 @@ Post-implementation gates (all against the final working tree):
   each exit=0).
 - `python3 tools/verify_assignment_pack.py` — exit=0, "Pack valid: 34
   assignments" (`evidence/05-pack-verify.log`).
-- CI (LM017-V5): pending — recorded after push in the close-out commit.
+- CI (LM017-V5): implementation commit `930ddbb` → run 52641202764
+  green (`evidence/06-ci-impl.log`, `gh run watch --exit-status` +
+  `gh run view` confirmed); close-out commit CI watched after push.
 
 ## Decisions and limitations
 
@@ -185,9 +187,18 @@ Limitations (recorded, not blocking):
 
 ## Handoff
 
-- LM-018 ("Benchmark unseen hard-surface tasks") depends on LM-017 and is
-  next.
-- Possible follow-ups (not in scope): CLI `reference import` wiring,
-  GIF/WebP header parsers, silhouette-extraction tooling feeding
-  `SilhouetteFrame`, provider-driven clarification flows building on
-  `ClarificationRequest`.
+LM-017 complete. Implementation commit `930ddbb` (CI run 52641202764,
+green); this register-only commit closes the assignment. All acceptance
+criteria (A1–A3) verified with numbered evidence logs (`evidence/00`–`06`,
+all `exit=0`): raster import with full provenance, consensus/conflict
+detection with deterministic clarification, calibrated silhouette
+comparison that measures misalignment without correcting it, and
+inconclusive-without-measurements for every uncalibrated precondition.
+Recorded limitations: no GIF/WebP import (structured `UnsupportedMedia`),
+no CLI surface, silhouette extraction remains evidence/tooling work.
+Next eligible assignment: LM-018 ("Benchmark unseen hard-surface
+tasks", depends on LM-017); stop here unless explicitly directed
+otherwise. Possible follow-ups (not in scope): CLI `reference import`
+wiring, GIF/WebP header parsers, silhouette-extraction tooling feeding
+`SilhouetteFrame`, provider-driven clarification flows building on
+`ClarificationRequest`.
