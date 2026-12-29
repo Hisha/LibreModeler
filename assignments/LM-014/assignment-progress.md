@@ -1,6 +1,6 @@
 # LM-014 — Progress
 
-**Status**  In progress
+**Status**  Complete
 
 ## Plan
 
@@ -194,14 +194,33 @@ excepted per precedent).
   `preserve_order`; `Value` maps are `BTreeMap` (sorted), so
   `serde_json::to_string` is a canonical fingerprint basis.
 
+## Close-out (2026-12-29)
+
+- Implementation commit `12e562a` ("LM-014: connect the plan-execute-inspect-correct
+  feedback loop"): feedback module, storage persistence, wire-integration
+  and live tests, `docs/feedback-loop.md`, this register.
+- CI run `52529004975` **failed** (exit 101): clippy 1.101 (CI stable;
+  local 1.93.1 lacks the lint) `map_or_identity` on the action fingerprint.
+  Fixup commit `894ab42` ("use Option::unwrap_or in the action fingerprint"):
+  `action.version.map_or(0, |version| version)` → `unwrap_or(0)`.
+- CI run `52529365111` **success** on `894ab42` (full SHA
+  `894ab424bf466e41dab9cd04c46830b162c6c970`): fmt, clippy
+  (`-D warnings`, all targets), build, workspace tests all green.
+- Pre-existing non-fatal manifest warning (`unused workspace dependency
+  libremodeler-providers`, Cargo.toml unchanged since LM-011) recorded in
+  `evidence/08-ci.log`; out of LM-014 scope.
+- All requirements and acceptance criteria complete with evidence:
+  A1 (known discrepancy → correction → `Completed`; undirected → `Waiting`
+  with reason; inconclusive recorded, never a pass), A2 (iteration/runtime/
+  inference budgets, repeated actions, regressing changes, failed required
+  checks, executor failure, cancellation), A3 (live run against the
+  owner-provided endpoint with image evidence and intervention counts:
+  0 completed / 1 waiting; `evidence/live-run/`).
+- Next eligible assignment: LM-015 (advanced autonomous recovery; depends
+  on LM-014). Stop here per the assignment workflow.
+
 ## Handoff
 
-Implement per the plan above; keep this register current. Gates:
-`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D
-warnings`, `cargo test --workspace`, `python3 tools/verify_assignment_pack.py`
-—all under `timeout --kill-after=5s 580s`, evidence logs under
-`assignments/LM-014/evidence/` numbered and ending `exit=N`. Live A3 run
-via `LIBREMODELOR_PROVIDER_LIVE=1` + endpoint env vars (endpoint config
-stays out of committed files). Two-commit close-out: implementation → push
-→ CI watch (full SHA) → register-only commit citing the CI run id → push.
-Stop after LM-014 unless asked to continue.
+Done. Keep this register as the record; evidence under
+`assignments/LM-014/evidence/` (git-ignored). Endpoint configuration
+remains out of committed source (runtime env vars only).
