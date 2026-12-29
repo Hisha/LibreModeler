@@ -134,7 +134,7 @@ any hosted service. Live tests require a configured endpoint."
 | A003 | Acceptance criteria | Document differences between configured and verified capabilities | Inspection | `docs/provider-contract.md` documents Unavailable/Configured/Verified semantics, probe behavior, gating and downgrade rules | Delivered: `docs/provider-contract.md` §3 (three-state table + state diagram; "Configuration declares expectations; only a probe can produce knowledge"), §4 probe semantics, §5 gating + runtime downgrade, §6 failure taxonomy, §7 env config, §8 secrets, §9 timeouts/cancellation/versioning | inspection of `docs/provider-contract.md` | COMPLETE |
 | D001 | Verification | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `timeout`-wrapped `cargo test --workspace`, `python3 tools/verify_assignment_pack.py` pass | CLI | exit 0 each | All four exit 0 on the final tree: fmt clean; clippy clean (`-D warnings`); workspace tests 23 binaries, 0 failed (core 137, providers lib 34, openai_mock 21, live_smoke 1-skip); pack verifier "Pack valid: 34 assignments, ordered dependencies and design checksum" | `00-fmt.log`, `01-clippy.log`, `02-test-workspace.log`, `03-pack-verify.log` | COMPLETE |
 | D002 | Deliverable | Evidence saved under `assignments/LM-011/evidence/`; no credentials recorded | Inspection | Numbered logs + targeted logs, git-ignored per repo convention; no secrets in any artifact | 7 evidence logs, each ending `exit=0`; grep over the evidence dir for credential-like strings (`sk-`, `Bearer`, `API_KEY=`) returns nothing; evidence dir is git-ignored (`.gitignore` lines 34–36; only `.gitkeep` tracked) | grep check run during close-out (inline, clean); `git check-ignore` convention | COMPLETE |
-| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed; CI checked | Inspection | Register maintained throughout; commits pushed to `origin/main` (authorized); CI green on implementation SHA | Register maintained throughout and finalized at close-out; implementation commit + push + CI check pending at the time of this row's update (two-commit close-out in progress) | to be updated after push/CI | IN PROGRESS |
+| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed; CI checked | Inspection | Register maintained throughout; commits pushed to `origin/main` (authorized); CI green on implementation SHA | Register maintained throughout and finalized at close-out. Implementation commit `907752f` pushed to `origin/main`; CI run 52450358978 (headSha `907752fe53686e8c64ca898bd6bdd3b72643cc2b`) completed **success** (Lint ✓, Build ✓, Test ✓). This register-update commit follows | `07-ci.log`; `gh run view 52450358978` | COMPLETE |
 
 ## Work sequence
 
@@ -197,7 +197,8 @@ Limitations (honest scope of what was verified):
 
 Read `assignment.md` and this register. Everything except the live endpoint
 smoke run is delivered and verified (register rows R001–R005, A001, A003,
-D001–D002 COMPLETE; evidence `00`–`06`). The remaining blocker is A002's
+D001–D003 COMPLETE; evidence `00`–`07`; CI run 52450358978 green on
+implementation SHA `907752f`). The remaining blocker is A002's
 live run: it needs a configured OpenAI-compatible endpoint
 (`LIBREMODELOR_PROVIDER_BASE_URL` / `..._MODEL`, optionally `..._API_KEY`)
 and `LIBREMODELOR_PROVIDER_LIVE=1`, or an explicit owner waiver. LM-012
