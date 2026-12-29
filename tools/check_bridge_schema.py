@@ -139,6 +139,34 @@ VALID = [
         ),
     ),
     (
+        "view.render (front, cpu)",
+        req(
+            "view.render",
+            {
+                "scene_path": SCENE,
+                "view": "front",
+                "output_path": "/tmp/lm007-schema/views/front.png",
+                "width_px": 640,
+                "height_px": 480,
+                "device": "cpu",
+            },
+        ),
+    ),
+    (
+        "view.render (perspective, gpu, boundary dims)",
+        req(
+            "view.render",
+            {
+                "scene_path": SCENE,
+                "view": "perspective",
+                "output_path": "/tmp/lm007-schema/views/persp.png",
+                "width_px": 1,
+                "height_px": 16384,
+                "device": "gpu",
+            },
+        ),
+    ),
+    (
         "minimal sphere (segments=3, rings=2)",
         req(
             "mesh.create_sphere",
@@ -310,6 +338,80 @@ INVALID = [
             {"scene_path": SCENE, "object_id": "c", "size_m": True},
         ),
     ),
+    (
+        "view.render unknown view",
+        req(
+            "view.render",
+            {
+                "scene_path": SCENE,
+                "view": "diagonal",
+                "output_path": "/tmp/lm007-schema/views/x.png",
+                "width_px": 64,
+                "height_px": 64,
+                "device": "cpu",
+            },
+        ),
+    ),
+    (
+        "view.render non-png output",
+        req(
+            "view.render",
+            {
+                "scene_path": SCENE,
+                "view": "front",
+                "output_path": "/tmp/lm007-schema/views/x.jpg",
+                "width_px": 64,
+                "height_px": 64,
+                "device": "cpu",
+            },
+        ),
+    ),
+    (
+        "view.render zero width",
+        req(
+            "view.render",
+            {
+                "scene_path": SCENE,
+                "view": "front",
+                "output_path": "/tmp/lm007-schema/views/x.png",
+                "width_px": 0,
+                "height_px": 64,
+                "device": "cpu",
+            },
+        ),
+    ),
+    (
+        "view.render oversize height",
+        req(
+            "view.render",
+            {
+                "scene_path": SCENE,
+                "view": "front",
+                "output_path": "/tmp/lm007-schema/views/x.png",
+                "width_px": 64,
+                "height_px": 16385,
+                "device": "cpu",
+            },
+        ),
+    ),
+    (
+        "view.render unknown device",
+        req(
+            "view.render",
+            {
+                "scene_path": SCENE,
+                "view": "front",
+                "output_path": "/tmp/lm007-schema/views/x.png",
+                "width_px": 64,
+                "height_px": 64,
+                "device": "cuda",
+            },
+        ),
+    ),
+    (
+        "view.render without payload",
+        req("view.render"),
+    ),
 ]
 
 failures = 0
@@ -368,6 +470,61 @@ inspect_response = {
         "saved": False,
     },
 }
+render_response = {
+    "protocol_version": 1,
+    "request_id": "req-3",
+    "status": "ok",
+    # The render result records camera pose, projection, framing,
+    # settings and lighting; saved is always false (read-only). The
+    # launcher additionally verifies the output PNG and records image and
+    # revision hashes outside the protocol.
+    "result": {
+        "operation": "view.render",
+        "scene_path": SCENE,
+        "scene_loaded": True,
+        "output_path": "/tmp/lm007-schema/views/front.png",
+        "view": "front",
+        "width_px": 640,
+        "height_px": 480,
+        "device": "cpu",
+        "camera": {
+            "location_m": [0.0, -2.732050807568877, 0.0],
+            "rotation_radians": [1.5707963267948966, 0.0, 0.0],
+            "projection": "orthographic",
+            "ortho_scale_m": 1.25,
+            "lens_mm": None,
+            "sensor_width_mm": 36.0,
+            "clip_start_m": 0.02732050807568877,
+            "clip_end_m": 12.732050807568877,
+        },
+        "framing": {
+            "bounds_min_m": [-0.5, -0.5, -0.5],
+            "bounds_max_m": [0.5, 0.5, 0.5],
+            "center_m": [0.0, 0.0, 0.0],
+            "bounding_radius_m": 0.8660254037844386,
+            "camera_distance_m": 2.732050807568877,
+        },
+        "settings": {
+            "engine": "CYCLES",
+            "device": "CPU",
+            "samples": 64,
+            "seed": 0,
+            "denoising": False,
+            "resolution_x": 640,
+            "resolution_y": 480,
+            "resolution_percentage": 100,
+            "film_transparent": True,
+            "file_format": "PNG",
+            "color_mode": "RGBA",
+            "color_depth": "8",
+        },
+        "lighting": {
+            "sun_energy": 3.0,
+            "sun_rotation_radians": [0.8726646259971648, 0.0, 0.5235987755982988],
+        },
+        "saved": False,
+    },
+}
 error_response = {
     "protocol_version": 1,
     "request_id": "req-1",
@@ -383,6 +540,7 @@ bad_response = {
 for label, response, should_pass in [
     ("ok response", ok_response, True),
     ("inspect ok response", inspect_response, True),
+    ("view.render ok response", render_response, True),
     ("error response", error_response, True),
     ("error with unknown category", bad_response, False),
 ]:

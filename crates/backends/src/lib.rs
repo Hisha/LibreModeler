@@ -40,12 +40,15 @@ pub use blender::{
 };
 pub use blender_ops::{
     BridgeTransform, CreateResult, DescribeResult, FixtureKind, FixtureResult, InspectResult,
-    JoinResult, OP_CREATE_CUBE, OP_CREATE_CYLINDER, OP_CREATE_FIXTURE, OP_CREATE_SPHERE, OP_JOIN,
-    OP_MESH_INSPECT, OP_SCENE_DESCRIBE, OP_SET_PARENT, OP_TRANSFORM, ObjectRecord, ParentResult,
-    PromotionOutcome, StagedScene, TransformResult, create_cube_request, create_cylinder_request,
+    JoinResult, MAX_DIMENSION_PX, OP_CREATE_CUBE, OP_CREATE_CYLINDER, OP_CREATE_FIXTURE,
+    OP_CREATE_SPHERE, OP_JOIN, OP_MESH_INSPECT, OP_SCENE_DESCRIBE, OP_SET_PARENT, OP_TRANSFORM,
+    OP_VIEW_RENDER, ObjectRecord, ParentResult, PromotionOutcome, RenderDevice, RenderProvenance,
+    StagedScene, TransformResult, VerifiedRender, ViewCameraInfo, ViewFraming, ViewLighting,
+    ViewRenderResult, ViewRenderSettings, create_cube_request, create_cylinder_request,
     create_fixture_request, create_fixture_result, create_result, create_sphere_request,
     describe_request, describe_result, inspect_request, inspect_result, join_request, join_result,
-    set_parent_request, set_parent_result, transform_request, transform_result,
+    render_request, set_parent_request, set_parent_result, transform_request, transform_result,
+    verify_render_output, view_render_result,
 };
 pub use extensions::{MOCK_NAMESPACE, widget_probe_definition};
 pub use mock::MockAdapter;

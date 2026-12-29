@@ -145,6 +145,7 @@ uniform and strictly positive.
 | `object.transform` | `object_id`, `translation_m[3]`, `rotation_radians[3]`, `scale` | Sets the world transform; the object must exist. |
 | `object.set_parent` | `child_id`, `parent_id`, `keep_world_transform` (default `true`) | With `keep_world_transform`, the child's world transform is preserved across the re-parent. Self-parenting and cycles are rejected. |
 | `object.join` | `target_id`, `source_ids` (non-empty, distinct, without the target) | Mesh objects only; sources are merged into the target and removed. |
+| `view.render` | `view`, `output_path`, `width_px`, `height_px`, `device` | LM-009 deterministic inspection render (PNG). Read-only: `saved` is always `false`. See [LM-009 view rendering](#lm-009-view-rendering). |
 
 ### LM-008 geometry checks
 
@@ -207,6 +208,89 @@ applies the decision: `Promoted` records the staged file's hash as the
 `promoted_revision`; `Rejected` leaves the state unchanged, which is how the
 failed revision is marked unusable — automatic acceptance never advances on
 an inconclusive required check.
+
+### LM-009 view rendering
+
+`view.render` produces one deterministic inspection image of the staged
+scene (DESIGN.md 6.3). It is strictly read-only: the bridge links an
+ephemeral camera and sun, renders, removes both in a `finally` block and
+never saves — the response's `saved` field is always `false` and the
+accepted revision hash cannot change across a render run.
+
+Payload fields (besides `scene_path`):
+
+- `view` — one of `front`, `back`, `left`, `right`, `top`, `bottom`,
+  `perspective` (exactly the seven core `RenderView` variants; the
+  assignment's front/side/top/perspective are a subset, side = left or
+  right).
+- `output_path` — absolute path of the PNG to write; must end in `.png`
+  and differ from `scene_path`. The parent directory is created.
+- `width_px`, `height_px` — image dimensions, each 1..=16384.
+- `device` — `cpu` (Blender's default, headless-proven) or `gpu`. The
+  gpu request sets Cycles' GPU device, but **a GPU is never required**:
+  when no GPU compute device is available Blender falls back to CPU and
+  the render completes (verified on a GPU-less machine).
+
+Framing contract (probe-verified against Blender 5.3.0; pinned by the
+real-Blender acceptance tests):
+
+| View | Camera Euler (rad) | Looks toward |
+|------|--------------------|--------------|
+| `front` | (π/2, 0, 0) | +Y |
+| `back` | (π/2, 0, π) | −Y |
+| `left` | (π/2, 0, −π/2) | +X |
+| `right` | (π/2, 0, π/2) | −X |
+| `top` | (0, 0, 0) | −Z |
+| `bottom` | (π, 0, 0) | +Z |
+| `perspective` | (60°, 0, 45°) | (−√6/4, √6/4, −1/2) |
+
+Framing uses the world-space AABB of the finite geometry (non-finite
+vertices excluded; a scene with no finite geometry is rejected):
+
+- Orthographic views: `ortho_scale = max(extent_u, extent_v · W/H) ·
+  1.25`, where `extent_u`/`extent_v` are the AABB extents in the view
+  plane (front/back: x-z, left/right: y-z, top/bottom: x-y).
+- Perspective: `distance = radius / sin(half-FOV) · 1.25`, the exact
+  bounding-sphere tangent cone (`sin`, not `tan`), with the half-FOV
+  taken along the smaller resolution dimension because sensor_fit AUTO
+  applies the sensor width to the larger dimension.
+- Clip planes adapt to the scene scale (`clip_end = distance + radius +
+  10`), so rendering works at any model scale.
+
+The camera targets the AABB center at `center − direction · distance`;
+the result records the full camera pose (location, rotation, projection,
+ortho scale or lens/sensor), the framing geometry (bounds, center,
+bounding radius, distance), the applied render settings and the sun
+lighting, so a render can be audited without rerunning it.
+
+Determinism and verification (Rust layer, `StagedScene::render_view`):
+
+- Fixed render configuration: Cycles, 64 samples, seed 0, denoising
+  off, 100 % resolution, transparent film, PNG RGBA 8-bit.
+- Before spawning, the request is validated (absolute, clean output
+  path with a `.png` suffix, dimension bounds, scene staged) and the
+  staged revision file must exist.
+- After the job, the output file must exist, be non-empty and be a
+  well-formed PNG whose IHDR matches the requested dimensions; the
+  launcher also cross-checks the echoed view/paths/dimensions/device and
+  requires `saved == false`. A lying backend fails closed as
+  `BackendFailure` — a missing or corrupt render can never be reported
+  as a successful visual inspection.
+- The verified file is then **normalized in place**: Blender writes five
+  volatile timing `tEXt` chunks (`Date`, `RenderTime`,
+  `cycles.ViewLayer.render_time`,
+  `cycles.ViewLayer.synchronization_time`,
+  `cycles.ViewLayer.total_time`) that change on every render even for
+  identical input. The launcher strips them, recomputes all chunk CRCs
+  and atomically rewrites the file, so two identical renders of one
+  revision produce byte-identical images.
+- The launcher records `image_sha256` (normalized bytes) and
+  `revision_sha256` (the staged scene file), associating every render
+  with the revision it reflects.
+
+Dependency note for LM-010: `output_path` and `device` are bridge wire
+extensions beyond the registry's standard `view.render` definition
+(`view`, `width_px`, `height_px`); the CLI mapping must supply them.
 
 ### Argument parsing note
 
@@ -327,7 +411,7 @@ being relied on:
 | Deadline expired (child killed and reaped) | `ResourceExhausted` |
 | Spawn failure; exit without a valid response; malformed or protocol-incompatible response; bridge-reported `backend_failure`; unparsable `--version` output | `BackendFailure` |
 
-## 9. Scope boundaries (LM-006, LM-007, LM-008)
+## 9. Scope boundaries (LM-006, LM-007, LM-008, LM-009)
 
 - No persistent worker: one bounded process per job (DESIGN.md 3.2).
 - No arbitrary model-generated Python: the bridge is reviewed application
@@ -350,3 +434,11 @@ being relied on:
   evaluator and `StagedScene::promote` are the integration points for later
   assignments. Pure evaluation leaves evidence references empty; callers
   attach them (DESIGN.md 11).
+- LM-009 adds deterministic inspection view rendering (`view.render`):
+  seven fixed cameras with documented framing rules, CPU/GPU device
+  selection that never requires a GPU, and launcher-side verification,
+  normalization and image/revision hashes. **Photorealistic rendering and
+  automated visual judgments are deferred to later work** (LM-009 scope
+  boundary): the operation delivers reproducible inspection images and
+  audit metadata, not image-quality judgments. CLI wiring is LM-010 and
+  image consumption is LM-012.

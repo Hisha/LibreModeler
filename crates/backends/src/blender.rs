@@ -42,7 +42,7 @@ pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 /// operations it accepts, and reports unsupported ones as structured
 /// errors. `health` is LM-006; the mesh/scene operations are LM-007;
 /// `mesh.create_fixture` and `mesh.inspect` are LM-008.
-pub const BRIDGE_OPERATIONS: [&str; 10] = [
+pub const BRIDGE_OPERATIONS: [&str; 11] = [
     "health",
     "scene.describe",
     "mesh.create_cylinder",
@@ -53,6 +53,7 @@ pub const BRIDGE_OPERATIONS: [&str; 10] = [
     "object.transform",
     "object.set_parent",
     "object.join",
+    "view.render",
 ];
 
 /// The reviewed Python bridge, embedded at build time from

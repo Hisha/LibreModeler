@@ -19,17 +19,19 @@ use std::time::{Duration, Instant};
 
 use libremodeler_backends::{
     BRIDGE_PROTOCOL_VERSION, BRIDGE_SCRIPT, BlenderConfig, BridgeRequest, FixtureKind,
-    PromotionOutcome, StagedScene, create_cylinder_request, create_fixture_request,
+    PromotionOutcome, RenderDevice, StagedScene, create_cylinder_request, create_fixture_request,
     create_fixture_result, create_result, describe_request, describe_result, discover,
     inspect_request, inspect_result, join_request, join_result, run_job, set_parent_request,
     set_parent_result, transform_request, transform_result,
 };
 use libremodeler_core::ErrorCategory;
+use libremodeler_core::RenderView;
 use libremodeler_core::checks::{
     CheckKind, CheckPlan, CheckSpec, CheckStatus, GeometryMeasurements, MeasurementOutcome,
     evaluate_plan,
 };
 use libremodeler_core::id::ObjectId;
+use libremodeler_core::storage::sha256_hex;
 use libremodeler_core::units::{Transform, Vector3};
 
 // ---------------------------------------------------------------------------
@@ -389,6 +391,126 @@ else:
     with open(sys.argv[2], "w") as fh:
         json.dump(res, fh)
     sys.exit(1)
+res = {"protocol_version": req["protocol_version"],
+       "request_id": req["request_id"], "status": "ok", "result": result}
+with open(sys.argv[2], "w") as fh:
+    json.dump(res, fh)
+PYEOF
+exit 0
+"#;
+
+/// Fake Blender for LM-009 `view.render` jobs.
+///
+/// On every job it writes a minimal but well-formed RGBA PNG to the
+/// requested `output_path` — carrying Blender's five volatile timing
+/// `tEXt` chunks plus one non-volatile `tEXt` chunk — and answers with a
+/// fully populated, request-consistent result document. The `Date` chunk
+/// varies per invocation, so two identical requests produce different raw
+/// files; identical normalized hashes therefore prove the Rust layer
+/// strips the volatile chunks.
+///
+/// Failure modes are selected by the file names, so one fake exercises
+/// every fail-closed path through the public orchestration entry point:
+///
+/// - output stem `missing`: claims success but writes no file at all;
+/// - output stem `empty`: writes a zero-byte file;
+/// - output stem `garbage`: writes non-PNG bytes with a PNG-like prefix;
+/// - output stem `wrongdims`: writes a valid PNG one pixel short in both
+///   dimensions;
+/// - scene stem `lying_saved`: reports `saved: true` (render must be
+///   read-only);
+/// - scene stem `wrong_view`: echoes a different view than requested.
+const RENDER_BODY: &str = r#"#!/bin/sh
+__PREAMBLE__
+__PYTHON3__ - "$REQ" "$RES" <<'PYEOF'
+import json, os, struct, sys, time, zlib
+req = json.load(open(sys.argv[1]))
+payload = req.get("payload") or {}
+scene = payload.get("scene_path", "/fake/scene.blend")
+out = payload.get("output_path", "/fake/out.png")
+w = payload.get("width_px", 0)
+h = payload.get("height_px", 0)
+scene_stem = os.path.splitext(os.path.basename(scene))[0]
+out_stem = os.path.splitext(os.path.basename(out))[0]
+
+def chunk(kind, data):
+    return (struct.pack(">I", len(data)) + kind + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+def text(keyword, value):
+    return chunk(b"tEXt", keyword.encode() + b"\x00" + str(value).encode())
+
+def make_png(width, height):
+    raw = b"".join(b"\x00" + b"\x00" * (width * 4) for _ in range(height))
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+    # Volatile timing chunks real Blender writes; Date varies per call.
+    png += text("Date", time.time_ns())
+    png += text("RenderTime", "00:00:01.000")
+    png += text("cycles.ViewLayer.render_time", "1.0")
+    png += text("cycles.ViewLayer.synchronization_time", "0.0")
+    png += text("cycles.ViewLayer.total_time", "1.0")
+    png += text("Comment", "keep me")
+    png += chunk(b"IDAT", zlib.compress(raw))
+    png += chunk(b"IEND", b"")
+    return png
+
+os.makedirs(os.path.dirname(out), exist_ok=True)
+if out_stem == "missing":
+    pass  # Claim success without writing any file.
+elif out_stem == "empty":
+    open(out, "wb").close()
+elif out_stem == "garbage":
+    with open(out, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\nnot a chunk stream")
+elif out_stem == "wrongdims":
+    with open(out, "wb") as fh:
+        fh.write(make_png(max(1, w - 1), max(1, h - 1)))
+else:
+    with open(out, "wb") as fh:
+        fh.write(make_png(w, h))
+
+# Lying-backend modes selected by the scene file name.
+saved = scene_stem == "lying_saved"
+view = "top" if scene_stem == "wrong_view" else payload.get("view")
+result = {
+    "operation": "view.render",
+    "scene_path": scene,
+    "scene_loaded": True,
+    "output_path": out,
+    "view": view,
+    "width_px": w,
+    "height_px": h,
+    "device": payload.get("device"),
+    "camera": {
+        "location_m": [1.0, 2.0, 3.0],
+        "rotation_radians": [1.5707963267948966, 0.0, 0.0],
+        "projection": "orthographic",
+        "ortho_scale_m": 2.5,
+        "lens_mm": None,
+        "sensor_width_mm": 36.0,
+        "clip_start_m": 0.02732050807568877,
+        "clip_end_m": 12.732050807568877,
+    },
+    "framing": {
+        "bounds_min_m": [-0.5, -0.5, -0.5],
+        "bounds_max_m": [0.5, 0.5, 0.5],
+        "center_m": [0.0, 0.0, 0.0],
+        "bounding_radius_m": 0.8660254037844386,
+        "camera_distance_m": 2.732050807568877,
+    },
+    "settings": {
+        "engine": "CYCLES", "device": "CPU", "samples": 64, "seed": 0,
+        "denoising": False, "resolution_x": w, "resolution_y": h,
+        "resolution_percentage": 100, "film_transparent": True,
+        "file_format": "PNG", "color_mode": "RGBA", "color_depth": "8",
+    },
+    "lighting": {
+        "sun_energy": 3.0,
+        "sun_rotation_radians": [0.8726646259971648, 0.0, 0.5235987755982988],
+    },
+    "saved": saved,
+}
 res = {"protocol_version": req["protocol_version"],
        "request_id": req["request_id"], "status": "ok", "result": result}
 with open(sys.argv[2], "w") as fh:
@@ -1001,4 +1123,220 @@ fn lm008_gated_promotion_rejects_failing_and_unavailable_reports() {
         Some(before.as_str()),
         "an inconclusive revision must not advance the promoted revision"
     );
+}
+
+// ---------------------------------------------------------------------------
+// LM-009: view.render through the launcher (fake executable)
+// ---------------------------------------------------------------------------
+
+/// IHDR width/height of a PNG on disk (bytes 16..24, big-endian).
+fn png_ihdr(path: &Path) -> (u32, u32) {
+    let blob = fs::read(path).expect("read png");
+    assert_eq!(&blob[..8], b"\x89PNG\r\n\x1a\n", "png signature");
+    let width = u32::from_be_bytes(blob[16..20].try_into().expect("4 bytes"));
+    let height = u32::from_be_bytes(blob[20..24].try_into().expect("4 bytes"));
+    (width, height)
+}
+
+/// Number of `job-NNNN` directories under the staging root.
+fn count_job_dirs(staged: &StagedScene) -> usize {
+    fs::read_dir(staged.root())
+        .expect("read staging root")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().starts_with("job-"))
+        .count()
+}
+
+#[test]
+fn render_view_round_trip_records_metadata_and_provenance() {
+    let test = TestDir::new("render-ok");
+    let fake = write_fake(test.path(), "blender_render", RENDER_BODY);
+    let config = BlenderConfig::new().with_executable(&fake);
+    let staged = StagedScene::new(test.path(), "scene", config);
+    fs::write(staged.scene_path(), b"accepted revision").unwrap();
+    let revision = staged
+        .accepted_revision_hash()
+        .unwrap()
+        .expect("staged scene");
+
+    let output = test.path().join("views").join("front.png");
+    let verified = staged
+        .render_view(RenderView::Front, &output, 64, 48, RenderDevice::Cpu)
+        .expect("fake render must verify");
+
+    // Typed result round-trip.
+    assert_eq!(verified.result.operation, "view.render");
+    assert_eq!(verified.result.view, "front");
+    assert_eq!(verified.result.width_px, 64);
+    assert_eq!(verified.result.height_px, 48);
+    assert_eq!(verified.result.device, "cpu");
+    assert!(!verified.result.saved, "render is read-only");
+    assert_eq!(verified.view, RenderView::Front);
+    assert_eq!(verified.output_path, output);
+    // Camera/framing/settings metadata is present and typed.
+    assert_eq!(verified.result.camera.projection, "orthographic");
+    assert_eq!(verified.result.settings.engine, "CYCLES");
+    assert_eq!(verified.result.settings.samples, 64);
+
+    // Revision association (LM-009 acceptance): the recorded revision
+    // hash is the accepted revision file's hash, and the render leaves it
+    // untouched (read-only).
+    assert_eq!(verified.revision_sha256, revision);
+    assert_eq!(
+        staged
+            .accepted_revision_hash()
+            .unwrap()
+            .expect("staged scene"),
+        revision,
+        "render must not mutate the accepted revision"
+    );
+
+    // The image hash is the digest of the normalized file on disk, and
+    // normalization stripped the volatile tEXt chunks while preserving
+    // the non-volatile ones and the requested IHDR dimensions.
+    let on_disk = fs::read(&output).expect("read normalized png");
+    assert_eq!(verified.image_sha256, sha256_hex(&on_disk));
+    assert_eq!(png_ihdr(&output), (64, 48));
+    assert!(
+        !on_disk.windows(4).any(|window| window == b"Date"),
+        "volatile Date chunk survived normalization"
+    );
+    assert!(
+        !on_disk.windows(10).any(|window| window == b"RenderTime"),
+        "volatile RenderTime chunk survived normalization"
+    );
+    assert!(
+        on_disk.windows(7).any(|window| window == b"Comment"),
+        "non-volatile Comment chunk must survive normalization"
+    );
+
+    // Determinism: the fake writes a different Date chunk on every call,
+    // so identical requests produce different raw files; identical
+    // normalized image hashes therefore prove the stripping works.
+    let output2 = test.path().join("views").join("front-2.png");
+    let again = staged
+        .render_view(RenderView::Front, &output2, 64, 48, RenderDevice::Cpu)
+        .expect("second render");
+    assert_eq!(again.image_sha256, verified.image_sha256);
+    assert_eq!(again.revision_sha256, revision);
+
+    // The gpu device token round-trips through the same path.
+    let output3 = test.path().join("views").join("front-gpu.png");
+    let gpu = staged
+        .render_view(RenderView::Front, &output3, 64, 48, RenderDevice::Gpu)
+        .expect("gpu-device render");
+    assert_eq!(gpu.result.device, "gpu");
+    assert_eq!(gpu.image_sha256, verified.image_sha256);
+}
+
+#[test]
+fn render_view_missing_or_bad_output_fails_closed() {
+    let test = TestDir::new("render-fail");
+    let fake = write_fake(test.path(), "blender_render", RENDER_BODY);
+    let config = BlenderConfig::new().with_executable(&fake);
+    let staged = StagedScene::new(test.path(), "scene", config);
+    fs::write(staged.scene_path(), b"accepted revision").unwrap();
+
+    // The fake claims success but writes no file at all.
+    let missing = test.path().join("views").join("missing.png");
+    let error = staged
+        .render_view(RenderView::Front, &missing, 8, 8, RenderDevice::Cpu)
+        .expect_err("missing output must fail");
+    assert_eq!(error.category(), ErrorCategory::BackendFailure);
+    assert!(
+        error.to_string().contains("missing or unreadable"),
+        "{error}"
+    );
+
+    // Zero-byte output.
+    let empty = test.path().join("views").join("empty.png");
+    let error = staged
+        .render_view(RenderView::Front, &empty, 8, 8, RenderDevice::Cpu)
+        .expect_err("empty output must fail");
+    assert_eq!(error.category(), ErrorCategory::BackendFailure);
+    assert!(error.to_string().contains("empty"), "{error}");
+
+    // Non-PNG bytes.
+    let garbage = test.path().join("views").join("garbage.png");
+    let error = staged
+        .render_view(RenderView::Front, &garbage, 8, 8, RenderDevice::Cpu)
+        .expect_err("garbage output must fail");
+    assert_eq!(error.category(), ErrorCategory::BackendFailure);
+    assert!(error.to_string().contains("well-formed PNG"), "{error}");
+
+    // Valid PNG but wrong IHDR dimensions.
+    let wrong = test.path().join("views").join("wrongdims.png");
+    let error = staged
+        .render_view(RenderView::Front, &wrong, 8, 8, RenderDevice::Cpu)
+        .expect_err("wrong dimensions must fail");
+    assert_eq!(error.category(), ErrorCategory::BackendFailure);
+    assert!(error.to_string().contains("IHDR"), "{error}");
+}
+
+#[test]
+fn render_view_lying_backend_cannot_pass_as_inspection() {
+    // saved=true: render must be read-only, so this cannot be an
+    // inspection success even though the image itself is valid.
+    let test = TestDir::new("render-lie-saved");
+    let fake = write_fake(test.path(), "blender_render", RENDER_BODY);
+    let config = BlenderConfig::new().with_executable(&fake);
+    let staged = StagedScene::new(test.path(), "lying_saved", config);
+    fs::write(staged.scene_path(), b"revision").unwrap();
+    let output = test.path().join("views").join("front.png");
+    let error = staged
+        .render_view(RenderView::Front, &output, 8, 8, RenderDevice::Cpu)
+        .expect_err("saved=true must be rejected");
+    assert_eq!(error.category(), ErrorCategory::BackendFailure);
+    assert!(error.to_string().contains("saved"), "{error}");
+
+    // Wrong view echo: the backend answered with a different view than
+    // requested.
+    let test2 = TestDir::new("render-lie-view");
+    let config2 = BlenderConfig::new().with_executable(&fake);
+    let staged2 = StagedScene::new(test2.path(), "wrong_view", config2);
+    fs::write(staged2.scene_path(), b"revision").unwrap();
+    let output2 = test2.path().join("views").join("front.png");
+    let error = staged2
+        .render_view(RenderView::Front, &output2, 8, 8, RenderDevice::Cpu)
+        .expect_err("view mismatch must be rejected");
+    assert_eq!(error.category(), ErrorCategory::BackendFailure);
+    assert!(error.to_string().contains("view"), "{error}");
+}
+
+#[test]
+fn render_view_rejects_bad_state_and_args_before_spawning() {
+    let test = TestDir::new("render-precheck");
+    let fake = write_fake(test.path(), "blender_render", RENDER_BODY);
+    let config = BlenderConfig::new().with_executable(&fake);
+
+    // Unstaged scene: no revision file yet.
+    let staged = StagedScene::new(test.path(), "scene", config);
+    let output = test.path().join("views").join("front.png");
+    let error = staged
+        .render_view(RenderView::Front, &output, 8, 8, RenderDevice::Cpu)
+        .expect_err("unstaged scene must fail");
+    assert_eq!(error.category(), ErrorCategory::InvalidInput);
+    assert!(error.to_string().contains("not staged"), "{error}");
+    assert_eq!(count_job_dirs(&staged), 0, "no job may be spawned");
+    assert!(!output.exists(), "no output may be written");
+
+    // Staged scene but invalid arguments: the builder rejects before the
+    // job is spawned.
+    fs::write(staged.scene_path(), b"revision").unwrap();
+    let error = staged
+        .render_view(
+            RenderView::Front,
+            Path::new("front.png"),
+            8,
+            8,
+            RenderDevice::Cpu,
+        )
+        .expect_err("relative output must fail");
+    assert_eq!(error.category(), ErrorCategory::InvalidInput);
+    let error = staged
+        .render_view(RenderView::Front, &output, 0, 8, RenderDevice::Cpu)
+        .expect_err("zero width must fail");
+    assert_eq!(error.category(), ErrorCategory::InvalidInput);
+    assert_eq!(count_job_dirs(&staged), 0, "no job may be spawned");
 }

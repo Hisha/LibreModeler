@@ -37,7 +37,7 @@ or, on failure::
     {"protocol_version": 1, "request_id": "<id>", "status": "error",
      "error": {"category": "invalid_input", "detail": "..."}}
 
-Operations (LM-007, LM-008; DESIGN.md 7.2). Every scene operation takes a
+Operations (LM-007, LM-008, LM-009; DESIGN.md 6.3, 7.2). Every scene operation takes a
 ``scene_path`` payload field: an absolute path to the staged native
 ``.blend`` file. The job loads that file when it exists and otherwise
 starts from a cleared (empty) scene; a successful mutation is saved back
@@ -73,12 +73,48 @@ SUPPORTED_OPERATIONS = (
     "object.transform",
     "object.set_parent",
     "object.join",
+    "view.render",
 )
 # Deterministic test-fixture generators (LM-008 acceptance criteria:
 # "known closed, open and invalid mesh fixtures"). The closed fixture is
 # the existing mesh.create_cube primitive; these two cover the open and
 # invalid classes. They are fixture generators, not modeling operations.
 FIXTURE_KINDS = ("open_plane", "nonfinite_cube")
+# Deterministic inspection views (LM-009; DESIGN.md 6.3). The tokens are
+# exactly the seven core RenderView variants — a superset of the
+# assignment's front/side/top/perspective. VIEW_TABLE maps each view to
+# its camera Euler (XYZ, radians) and, for the orthographic views, the two
+# world axes spanning the image plane (horizontal u, vertical v). Blender
+# cameras look down their local -Z axis; the table was verified against
+# real Blender 5.3.0 (assignments/LM-009 probe).
+RENDER_VIEWS = ("front", "back", "left", "right", "top", "bottom", "perspective")
+VIEW_TABLE = {
+    "front": ((math.pi / 2, 0.0, 0.0), (0, 2)),
+    "back": ((math.pi / 2, 0.0, math.pi), (0, 2)),
+    "right": ((math.pi / 2, 0.0, math.pi / 2), (1, 2)),
+    "left": ((math.pi / 2, 0.0, -math.pi / 2), (1, 2)),
+    "top": ((0.0, 0.0, 0.0), (0, 1)),
+    "bottom": ((math.pi, 0.0, 0.0), (0, 1)),
+    # Perspective: azimuth 45 degrees, elevation 30 degrees (front-right).
+    "perspective": ((math.radians(60.0), 0.0, math.radians(45.0)), None),
+}
+RENDER_DEVICES = ("cpu", "gpu")
+# Fixed modest sample count: the 4096 factory default is far too slow for
+# headless inspection renders. With a fixed seed and denoising off,
+# identical renders are byte-identical apart from Blender's volatile
+# timing tEXt chunks (probe-verified; the Rust layer strips those).
+RENDER_SAMPLES = 64
+# Framing margin: the object's silhouette/bounding sphere spans at most
+# 1/FRAMING_MARGIN of the frame in every view.
+FRAMING_MARGIN = 1.25
+# Upper bound on render dimensions (mirrored by the Rust-side validation).
+MAX_DIMENSION_PX = 16384
+# Fixed sun lighting (probe-verified: object visible and correctly shaded;
+# fixed energy/orientation keeps renders reproducible).
+SUN_ENERGY = 3.0
+SUN_ROTATION_RADIANS = (math.radians(50.0), 0.0, math.radians(30.0))
+# Perspective projection constants (Blender defaults; recorded in metadata).
+PERSPECTIVE_LENS_MM = 50.0
 MAX_DETAIL_LEN = 2000
 # Mirrors libremodeler_core::id::MAX_ID_LEN (token rules are validated
 # again here because the bridge is the operation authority).
@@ -603,6 +639,269 @@ def handle_mesh_create_fixture(payload):
     }
 
 
+# ---------------------------------------------------------------------------
+# View rendering (LM-009; DESIGN.md 6.3 visual inspection)
+# ---------------------------------------------------------------------------
+
+
+def _view_direction(euler):
+    """Unit vector the camera looks along for an XYZ Euler with ry = 0.
+
+    Blender cameras look down their local -Z axis, so the world-space look
+    direction is ``Rz(rz) @ Rx(rx) @ (0, 0, -1)``::
+
+        (-sin(rx) sin(rz), sin(rx) cos(rz), -cos(rx))
+
+    All table entries have ry = 0, so this closed form is exact.
+    """
+    rx, _, rz = euler
+    return (
+        -math.sin(rx) * math.sin(rz),
+        math.sin(rx) * math.cos(rz),
+        -math.cos(rx),
+    )
+
+
+def world_geometry_bounds():
+    """World-space AABB of all finite mesh vertices in the loaded scene.
+
+    Reuses the ``measure_mesh`` finiteness discipline (LM-008): only world
+    positions built from finite stored coordinates count, so NaN geometry
+    can never poison the framing box. Returns ``(bounds_min, bounds_max)``
+    (meters) or raises ``InvalidInputError`` when the scene has no mesh
+    geometry or no finite world-space positions.
+    """
+    import bpy
+
+    meshes = [obj for obj in bpy.data.objects if obj.type == "MESH"]
+    if not meshes:
+        raise InvalidInputError(
+            "scene contains no mesh geometry; stage renderable geometry first"
+        )
+    positions = []
+    for obj in meshes:
+        for vertex in obj.data.vertices:
+            position = obj.matrix_world @ vertex.co
+            if all(math.isfinite(component) for component in position):
+                positions.append(position)
+    if not positions:
+        raise InvalidInputError(
+            "scene geometry has no finite world-space positions; cannot "
+            "frame a view"
+        )
+    bounds_min = [
+        min(position[axis] for position in positions) for axis in range(3)
+    ]
+    bounds_max = [
+        max(position[axis] for position in positions) for axis in range(3)
+    ]
+    return bounds_min, bounds_max
+
+
+def handle_view_render(payload):
+    """Renders one inspection view; read-only w.r.t. the scene file.
+
+    LM-009 (DESIGN.md 6.3): deterministic orthographic and perspective
+    views with recorded camera pose, projection, framing, lighting, render
+    settings and resolution. The scene file is never saved — inspection
+    does not mutate the accepted revision. The camera and sun light are
+    ephemeral: created in memory for this job and removed before the
+    result is returned. The raw PNG is written to ``output_path``; the
+    Rust layer verifies it (existence, PNG validity, IHDR dimensions),
+    strips Blender's volatile timing chunks and hashes it, so a missing or
+    corrupt render can never be reported as a successful inspection.
+    """
+    require_payload(payload)
+    reject_unknown_keys(
+        payload,
+        ("scene_path", "view", "output_path", "width_px", "height_px", "device"),
+    )
+    scene_path = require_scene_path(payload)
+    view = require_str(payload, "view")
+    if view not in RENDER_VIEWS:
+        raise InvalidInputError(
+            "view must be one of %s; got %r" % (", ".join(RENDER_VIEWS), view)
+        )
+    output_path = require_str(payload, "output_path")
+    if not os.path.isabs(output_path):
+        raise InvalidInputError(
+            "output_path must be an absolute path, got %r" % (output_path,)
+        )
+    output_path = os.path.abspath(output_path)
+    if not output_path.endswith(".png"):
+        raise InvalidInputError(
+            "output_path must end with .png, got %r" % (output_path,)
+        )
+    if output_path == scene_path:
+        raise InvalidInputError("output_path must differ from scene_path")
+    width_px = require_int(payload, "width_px", minimum=1, maximum=MAX_DIMENSION_PX)
+    height_px = require_int(payload, "height_px", minimum=1, maximum=MAX_DIMENSION_PX)
+    device = require_str(payload, "device")
+    if device not in RENDER_DEVICES:
+        raise InvalidInputError(
+            "device must be one of %s; got %r" % (", ".join(RENDER_DEVICES), device)
+        )
+
+    if not os.path.isfile(scene_path):
+        raise InvalidInputError("scene file does not exist: %s" % (scene_path,))
+
+    import bpy
+
+    scene_loaded = load_scene(scene_path)
+    bounds_min, bounds_max = world_geometry_bounds()
+    center = [(bounds_min[axis] + bounds_max[axis]) / 2.0 for axis in range(3)]
+    extents = [bounds_max[axis] - bounds_min[axis] for axis in range(3)]
+    radius = 0.5 * math.sqrt(sum(extent * extent for extent in extents))
+
+    euler, plane_axes = VIEW_TABLE[view]
+    direction = _view_direction(euler)
+
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+    cam_data = bpy.data.cameras.new("lm_view_camera")
+    sun_data = bpy.data.lights.new("lm_view_sun", type="SUN")
+    cam = bpy.data.objects.new("lm_view_camera", cam_data)
+    sun = bpy.data.objects.new("lm_view_sun", sun_data)
+    scene = bpy.context.scene
+    scene.collection.objects.link(cam)
+    scene.collection.objects.link(sun)
+    sun_data.energy = SUN_ENERGY
+    sun.rotation_euler = SUN_ROTATION_RADIANS
+    # Capture before the rig is removed; the result is built from locals so
+    # no removed datablock is ever touched.
+    sensor_width_mm = float(cam_data.sensor_width)
+
+    try:
+        if view == "perspective":
+            if radius <= 0.0:
+                raise InvalidInputError(
+                    "geometry is degenerate (zero bounding sphere); cannot "
+                    "frame a perspective view"
+                )
+            cam_data.type = "PERSP"
+            cam_data.lens = PERSPECTIVE_LENS_MM
+            # sensor_fit AUTO applies sensor_width to the larger resolution
+            # dimension, so the narrower (binding) half-FOV is the one along
+            # the smaller dimension.
+            larger = max(width_px, height_px)
+            smaller = min(width_px, height_px)
+            half_fov = math.atan(
+                (cam_data.sensor_width / 2.0) * (smaller / larger) / cam_data.lens
+            )
+            # Exact bounding-sphere tangent cone: the sphere of radius
+            # r subtends asin(r/d), so d = r / sin(half_fov) * margin fits.
+            distance = radius / math.sin(half_fov) * FRAMING_MARGIN
+            ortho_scale = None
+        else:
+            u_axis, v_axis = plane_axes
+            # ortho_scale spans the horizontal extent; the vertical extent
+            # is ortho_scale * height/width. Fit the silhouette in both.
+            ortho_scale = (
+                max(extents[u_axis], extents[v_axis] * width_px / height_px)
+                * FRAMING_MARGIN
+            )
+            if ortho_scale <= 0.0:
+                raise InvalidInputError(
+                    "geometry is degenerate (zero extent in the view plane); "
+                    "cannot frame an orthographic view"
+                )
+            cam_data.type = "ORTHO"
+            cam_data.ortho_scale = ortho_scale
+            distance = radius * 2.0 + 1.0
+
+        cam_data.clip_start = max(1e-4, distance / 100.0)
+        cam_data.clip_end = distance + radius + 10.0
+        clip_start_m = float(cam_data.clip_start)
+        clip_end_m = float(cam_data.clip_end)
+        location = tuple(
+            center[axis] - distance * direction[axis] for axis in range(3)
+        )
+        cam.location = location
+        cam.rotation_euler = euler
+        scene.camera = cam
+
+        scene.render.engine = "CYCLES"
+        scene.cycles.device = "CPU" if device == "cpu" else "GPU"
+        scene.cycles.samples = RENDER_SAMPLES
+        scene.cycles.use_denoising = False
+        scene.cycles.seed = 0
+        scene.render.resolution_x = width_px
+        scene.render.resolution_y = height_px
+        scene.render.resolution_percentage = 100
+        scene.render.image_settings.file_format = "PNG"
+        scene.render.image_settings.color_mode = "RGBA"
+        scene.render.image_settings.color_depth = "8"
+        scene.render.film_transparent = True
+        scene.render.filepath = output_path
+        bpy.ops.render.render(write_still=True)
+    finally:
+        # Ephemeral rig hygiene: the scene is never saved, so removal keeps
+        # in-memory state clean for any follow-up work in this process.
+        scene.camera = None
+        bpy.data.objects.remove(cam, do_unlink=True)
+        bpy.data.objects.remove(sun, do_unlink=True)
+        bpy.data.cameras.remove(cam_data)
+        bpy.data.lights.remove(sun_data)
+
+    return {
+        "operation": "view.render",
+        "scene_path": scene_path,
+        "scene_loaded": scene_loaded,
+        "output_path": output_path,
+        "view": view,
+        "width_px": int(width_px),
+        "height_px": int(height_px),
+        "device": device,
+        "camera": {
+            "location_m": [_clean(value) for value in location],
+            "rotation_radians": [_clean(value) for value in euler],
+            "projection": (
+                "perspective" if view == "perspective" else "orthographic"
+            ),
+            "ortho_scale_m": (
+                _clean(ortho_scale) if ortho_scale is not None else None
+            ),
+            "lens_mm": (
+                _clean(PERSPECTIVE_LENS_MM)
+                if view == "perspective"
+                else None
+            ),
+            "sensor_width_mm": _clean(sensor_width_mm),
+            "clip_start_m": _clean(clip_start_m),
+            "clip_end_m": _clean(clip_end_m),
+        },
+        "framing": {
+            "bounds_min_m": [_clean(value) for value in bounds_min],
+            "bounds_max_m": [_clean(value) for value in bounds_max],
+            "center_m": [_clean(value) for value in center],
+            "bounding_radius_m": _clean(radius),
+            "camera_distance_m": _clean(distance),
+        },
+        "settings": {
+            "engine": "CYCLES",
+            "device": "CPU" if device == "cpu" else "GPU",
+            "samples": RENDER_SAMPLES,
+            "seed": 0,
+            "denoising": False,
+            "resolution_x": int(width_px),
+            "resolution_y": int(height_px),
+            "resolution_percentage": 100,
+            "film_transparent": True,
+            "file_format": "PNG",
+            "color_mode": "RGBA",
+            "color_depth": "8",
+        },
+        "lighting": {
+            "sun_energy": _clean(SUN_ENERGY),
+            "sun_rotation_radians": [
+                _clean(value) for value in SUN_ROTATION_RADIANS
+            ],
+        },
+        # Read-only: the accepted revision is never written by render.
+        "saved": False,
+    }
+
+
 def handle_object_transform(payload):
     require_payload(payload)
     reject_unknown_keys(
@@ -775,6 +1074,8 @@ def dispatch(operation, payload):
         return handle_object_set_parent(payload)
     if operation == "object.join":
         return handle_object_join(payload)
+    if operation == "view.render":
+        return handle_view_render(payload)
     # Unreachable: main() validates the operation against SUPPORTED_OPERATIONS.
     raise ValueError("unreachable operation %r" % (operation,))
 

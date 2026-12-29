@@ -33,11 +33,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use libremodeler_core::ContractError;
+use libremodeler_core::RenderView;
 use libremodeler_core::checks::{
     CheckReport, GeometryMeasurements, PromotionDecision, decide_promotion,
 };
 use libremodeler_core::id::ObjectId;
-use libremodeler_core::storage::{StorageError, hash_file};
+use libremodeler_core::storage::{StorageError, hash_file, sha256_hex};
 use libremodeler_core::units::{Transform, Vector3};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,12 @@ pub const OP_JOIN: &str = "object.join";
 pub const OP_CREATE_FIXTURE: &str = "mesh.create_fixture";
 /// Bridge operation name: measure one mesh object (read-only).
 pub const OP_MESH_INSPECT: &str = "mesh.inspect";
+/// Bridge operation name: render one inspection view (LM-009; read-only
+/// w.r.t. the staged scene — DESIGN.md 6.3 visual inspection).
+pub const OP_VIEW_RENDER: &str = "view.render";
+/// Upper bound on render dimensions in pixels, mirrored by the bridge
+/// (LM-009).
+pub const MAX_DIMENSION_PX: u32 = 16_384;
 
 // ---------------------------------------------------------------------------
 // Request builders (validate before any job is spawned)
@@ -416,6 +423,150 @@ pub fn inspect_request(
     ))
 }
 
+/// Lower-case wire token for a [`RenderView`] (the bridge view
+/// vocabulary; exactly the seven core variants — LM-009).
+fn render_view_token(view: RenderView) -> &'static str {
+    match view {
+        RenderView::Front => "front",
+        RenderView::Back => "back",
+        RenderView::Left => "left",
+        RenderView::Right => "right",
+        RenderView::Top => "top",
+        RenderView::Bottom => "bottom",
+        RenderView::Perspective => "perspective",
+    }
+}
+
+/// Compute device for a render job (LM-009 requirement: configurable
+/// CPU/GPU renderer settings without requiring a GPU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderDevice {
+    /// Force the CPU device (Blender's default; headless-proven).
+    Cpu,
+    /// Request the GPU device. Blender falls back to CPU gracefully when
+    /// no GPU compute device is available (probe-verified on Blender
+    /// 5.3.0), so a GPU is never *required*.
+    Gpu,
+}
+
+impl RenderDevice {
+    /// The lower-case wire token (`cpu` / `gpu`).
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+impl std::str::FromStr for RenderDevice {
+    type Err = ContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "cpu" => Ok(Self::Cpu),
+            "gpu" => Ok(Self::Gpu),
+            other => Err(ContractError::invalid_field(
+                "device",
+                format!("must be 'cpu' or 'gpu', got '{other}'"),
+            )),
+        }
+    }
+}
+
+/// Validates the render output path: absolute, clean (no `..`
+/// components) and a `.png` file name.
+///
+/// The bridge normalizes `output_path` with `os.path.abspath`; requiring
+/// a clean absolute path here keeps the Rust-side string identical to the
+/// bridge's normalized echo, so the post-job echo check can compare
+/// exactly.
+fn output_path_string(output_path: &Path) -> Result<String, ContractError> {
+    if !output_path.is_absolute() {
+        return Err(ContractError::invalid_field(
+            "output_path",
+            format!("must be an absolute path, got '{}'", output_path.display()),
+        ));
+    }
+    if output_path
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(ContractError::invalid_field(
+            "output_path",
+            format!(
+                "must not contain '..' components, got '{}'",
+                output_path.display()
+            ),
+        ));
+    }
+    let text = output_path.to_string_lossy().into_owned();
+    if !text.ends_with(".png") {
+        return Err(ContractError::invalid_field(
+            "output_path",
+            format!("must end with '.png', got '{text}'"),
+        ));
+    }
+    Ok(text)
+}
+
+/// Validates one render dimension (LM-009: configurable resolution).
+fn validate_dimension(field: &str, value: u32) -> Result<u32, ContractError> {
+    if value == 0 || value > MAX_DIMENSION_PX {
+        return Err(ContractError::invalid_field(
+            field,
+            format!("must be between 1 and {MAX_DIMENSION_PX}, got {value}"),
+        ));
+    }
+    Ok(value)
+}
+
+/// Builds a validated `view.render` request (LM-009; DESIGN.md 6.3).
+///
+/// All validation runs *before* any job is spawned: view/device tokens,
+/// image dimensions in `1..=16384`, and an absolute, clean `.png`
+/// output path distinct from the scene path. The bridge re-validates
+/// independently (it is the operation authority). The scene *file* is
+/// not checked here — builders stay pure; the staged-file existence
+/// check belongs to [`StagedScene::render_view`] (orchestration).
+///
+/// # Errors
+///
+/// [`ContractError::InvalidField`] for any invalid argument, naming the
+/// affected field.
+pub fn render_request(
+    scene_path: &Path,
+    view: RenderView,
+    output_path: &Path,
+    width_px: u32,
+    height_px: u32,
+    device: RenderDevice,
+) -> Result<BridgeRequest, ContractError> {
+    let scene = scene_path_string(scene_path)?;
+    let output = output_path_string(output_path)?;
+    if output == scene {
+        return Err(ContractError::invalid_field(
+            "output_path",
+            "must differ from scene_path",
+        ));
+    }
+    validate_dimension("width_px", width_px)?;
+    validate_dimension("height_px", height_px)?;
+    Ok(BridgeRequest::new(
+        OP_VIEW_RENDER,
+        Some(json!({
+            "scene_path": scene,
+            "view": render_view_token(view),
+            "output_path": output,
+            "width_px": width_px,
+            "height_px": height_px,
+            "device": device.as_str(),
+        })),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Staged native files (DESIGN.md 7.3)
 // ---------------------------------------------------------------------------
@@ -548,6 +699,83 @@ impl StagedScene {
             }
             PromotionDecision::Reject { reasons } => Ok(PromotionOutcome::Rejected { reasons }),
         }
+    }
+
+    /// Renders one inspection view of the staged scene (LM-009;
+    /// DESIGN.md 6.3 visual inspection).
+    ///
+    /// The scene must already be staged (a mutating operation must have
+    /// saved it); render itself is **read-only** — the accepted revision
+    /// file is never written, so [`StagedScene::accepted_revision_hash`]
+    /// is unchanged across the job.
+    ///
+    /// The pipeline fails closed (LM-009 acceptance: "missing or failed
+    /// renders cannot be reported as successful visual inspection"):
+    ///
+    /// 1. pre-spawn: the builder validates all arguments and the staged
+    ///    file must exist;
+    /// 2. the job runs through the normal bridge protocol;
+    /// 3. post-job: [`view_render_result`] type-checks the bridge result,
+    ///    the echo is cross-checked against the request (a lying backend
+    ///    fails), and [`verify_render_output`] requires a non-empty,
+    ///    valid PNG whose IHDR dimensions match the request before any
+    ///    hash is recorded.
+    ///
+    /// # Errors
+    ///
+    /// - [`ContractError::InvalidField`] for invalid arguments or an
+    ///   unstaged scene;
+    /// - as [`StagedScene::run`] for job-level failures (missing
+    ///   executable, deadline, bridge-reported errors);
+    /// - [`ContractError::BackendFailure`] when the result or the output
+    ///   file does not corroborate a successful render;
+    /// - [`ContractError::InternalFault`] when the normalized image
+    ///   cannot be written or the revision cannot be hashed.
+    pub fn render_view(
+        &self,
+        view: RenderView,
+        output_path: &Path,
+        width_px: u32,
+        height_px: u32,
+        device: RenderDevice,
+    ) -> Result<VerifiedRender, ContractError> {
+        if !self.scene_path.is_file() {
+            return Err(ContractError::invalid_field(
+                "scene_path",
+                format!(
+                    "scene is not staged yet: '{}'; run a mutating operation \
+                     first",
+                    self.scene_path.display()
+                ),
+            ));
+        }
+        let request = render_request(
+            &self.scene_path,
+            view,
+            output_path,
+            width_px,
+            height_px,
+            device,
+        )?;
+        let response = self.run(&request)?;
+        let result = view_render_result(&response)?;
+        check_render_echo(
+            &result,
+            view,
+            &self.scene_path,
+            output_path,
+            width_px,
+            height_px,
+            device,
+        )?;
+        let provenance = verify_render_output(output_path, &self.scene_path, width_px, height_px)?;
+        Ok(VerifiedRender {
+            result,
+            view,
+            image_sha256: provenance.image_sha256,
+            revision_sha256: provenance.revision_sha256,
+            output_path: output_path.to_path_buf(),
+        })
     }
 }
 
@@ -883,6 +1111,442 @@ pub fn create_fixture_result(response: &BridgeResponse) -> Result<FixtureResult,
 /// typed inspect schema.
 pub fn inspect_result(response: &BridgeResponse) -> Result<InspectResult, ContractError> {
     parse_result(response, OP_MESH_INSPECT)
+}
+
+// ---------------------------------------------------------------------------
+// View rendering (LM-009; DESIGN.md 6.3 visual inspection)
+// ---------------------------------------------------------------------------
+
+/// Camera metadata of a rendered view (LM-009: "record camera pose,
+/// projection, ...").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewCameraInfo {
+    /// Camera location in world space (meters, Blender Z-up frame).
+    pub location_m: [f64; 3],
+    /// Camera Euler rotation (XYZ, radians).
+    pub rotation_radians: [f64; 3],
+    /// `"orthographic"` or `"perspective"`.
+    pub projection: String,
+    /// Orthographic scale in meters (null for perspective views).
+    pub ortho_scale_m: Option<f64>,
+    /// Lens focal length in mm (null for orthographic views).
+    pub lens_mm: Option<f64>,
+    /// Sensor width in mm (Blender default 36.0).
+    pub sensor_width_mm: f64,
+    /// Near clip distance (meters).
+    pub clip_start_m: f64,
+    /// Far clip distance (meters).
+    pub clip_end_m: f64,
+}
+
+/// Framing metadata of a rendered view (LM-009: deterministic framing
+/// rules made explicit).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewFraming {
+    /// World-space AABB minimum (meters) of the finite geometry.
+    pub bounds_min_m: [f64; 3],
+    /// World-space AABB maximum (meters) of the finite geometry.
+    pub bounds_max_m: [f64; 3],
+    /// AABB center (meters) the camera targets.
+    pub center_m: [f64; 3],
+    /// Bounding-sphere radius (meters).
+    pub bounding_radius_m: f64,
+    /// Camera-to-center distance (meters).
+    pub camera_distance_m: f64,
+}
+
+/// Render settings actually applied (LM-009: "record ... render
+/// settings").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewRenderSettings {
+    /// Render engine (`"CYCLES"`).
+    pub engine: String,
+    /// Actual compute device label (`"CPU"` / `"GPU"`).
+    pub device: String,
+    /// Sample count (fixed for determinism).
+    pub samples: u32,
+    /// Sampling seed (fixed for determinism).
+    pub seed: u32,
+    /// Whether denoising was enabled (false for determinism).
+    pub denoising: bool,
+    /// Resolution width (pixels).
+    pub resolution_x: u32,
+    /// Resolution height (pixels).
+    pub resolution_y: u32,
+    /// Resolution percentage (100).
+    pub resolution_percentage: u32,
+    /// Whether the film is transparent (true: PNG RGBA).
+    pub film_transparent: bool,
+    /// File format (`"PNG"`).
+    pub file_format: String,
+    /// Color mode (`"RGBA"`).
+    pub color_mode: String,
+    /// Color depth (`"8"`).
+    pub color_depth: String,
+}
+
+/// Lighting metadata of a rendered view (deterministic sun rig).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewLighting {
+    /// Sun light energy.
+    pub sun_energy: f64,
+    /// Sun rotation (XYZ, radians).
+    pub sun_rotation_radians: [f64; 3],
+}
+
+/// Typed `view.render` result document (LM-009).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewRenderResult {
+    /// Operation echo (`view.render`).
+    pub operation: String,
+    /// The staged scene path that was rendered.
+    pub scene_path: String,
+    /// Whether an existing file was opened.
+    pub scene_loaded: bool,
+    /// Output path the raw PNG was written to.
+    pub output_path: String,
+    /// View token (`front`/`back`/`left`/`right`/`top`/`bottom`/
+    /// `perspective`).
+    pub view: String,
+    /// Requested width (pixels).
+    pub width_px: u32,
+    /// Requested height (pixels).
+    pub height_px: u32,
+    /// Requested device token (`cpu`/`gpu`).
+    pub device: String,
+    /// Camera pose and projection.
+    pub camera: ViewCameraInfo,
+    /// Framing geometry.
+    pub framing: ViewFraming,
+    /// Applied render settings.
+    pub settings: ViewRenderSettings,
+    /// Applied lighting.
+    pub lighting: ViewLighting,
+    /// Always false: render is read-only and never writes the accepted
+    /// revision.
+    pub saved: bool,
+}
+
+/// Parses a `view.render` result (LM-009).
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response carries no result,
+/// the operation echo does not match, or the document does not match the
+/// typed schema.
+pub fn view_render_result(response: &BridgeResponse) -> Result<ViewRenderResult, ContractError> {
+    parse_result(response, OP_VIEW_RENDER)
+}
+
+/// Provenance hashes of a verified render output (LM-009: "record ...
+/// revision and image hashes").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderProvenance {
+    /// SHA-256 (hex) of the *normalized* image written to the output
+    /// path: Blender's volatile timing `tEXt` chunks are stripped, so the
+    /// digest is byte-reproducible across identical renders.
+    pub image_sha256: String,
+    /// SHA-256 (hex) of the scene revision file the render reflects.
+    pub revision_sha256: String,
+}
+
+/// A verified render job outcome (LM-009).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedRender {
+    /// Typed bridge result (camera pose, framing, settings, lighting).
+    pub result: ViewRenderResult,
+    /// The view that was rendered.
+    pub view: RenderView,
+    /// Normalized image SHA-256 (hex).
+    pub image_sha256: String,
+    /// Scene revision SHA-256 (hex) the render reflects.
+    pub revision_sha256: String,
+    /// Path of the normalized image on disk.
+    pub output_path: PathBuf,
+}
+
+/// Cross-checks a typed render result against the request.
+///
+/// A lying or confused backend must never pass as a successful
+/// inspection (LM-009 acceptance): every echoed field must match what
+/// was requested, and `saved` must be false (render is read-only).
+fn check_render_echo(
+    result: &ViewRenderResult,
+    view: RenderView,
+    scene_path: &Path,
+    output_path: &Path,
+    width_px: u32,
+    height_px: u32,
+    device: RenderDevice,
+) -> Result<(), ContractError> {
+    let mismatch = |field: &str, expected: String, found: String| {
+        ContractError::backend_failure(
+            "blender",
+            format!("{field} mismatch: expected '{expected}', got '{found}'"),
+        )
+    };
+    if result.view != render_view_token(view) {
+        return Err(mismatch(
+            "view",
+            render_view_token(view).to_owned(),
+            result.view.clone(),
+        ));
+    }
+    if result.scene_path != scene_path.to_string_lossy() {
+        return Err(mismatch(
+            "scene_path",
+            scene_path.to_string_lossy().into_owned(),
+            result.scene_path.clone(),
+        ));
+    }
+    if result.output_path != output_path.to_string_lossy() {
+        return Err(mismatch(
+            "output_path",
+            output_path.to_string_lossy().into_owned(),
+            result.output_path.clone(),
+        ));
+    }
+    if result.width_px != width_px {
+        return Err(mismatch(
+            "width_px",
+            width_px.to_string(),
+            result.width_px.to_string(),
+        ));
+    }
+    if result.height_px != height_px {
+        return Err(mismatch(
+            "height_px",
+            height_px.to_string(),
+            result.height_px.to_string(),
+        ));
+    }
+    if result.device != device.as_str() {
+        return Err(mismatch(
+            "device",
+            device.as_str().to_owned(),
+            result.device.clone(),
+        ));
+    }
+    if result.saved {
+        return Err(ContractError::backend_failure(
+            "blender",
+            "view.render reported saved=true; render must be read-only",
+        ));
+    }
+    Ok(())
+}
+
+/// The 8-byte PNG file signature.
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Volatile PNG `tEXt` keywords Blender writes on every render.
+///
+/// Probe-verified (LM-009): these are the *only* chunks that differ
+/// between two identical renders — the IDAT stream and all other chunks
+/// are byte-identical. Stripping them makes the image hash
+/// byte-reproducible.
+const VOLATILE_PNG_TEXT_KEYS: [&str; 5] = [
+    "Date",
+    "RenderTime",
+    "cycles.ViewLayer.render_time",
+    "cycles.ViewLayer.synchronization_time",
+    "cycles.ViewLayer.total_time",
+];
+
+/// One parsed PNG chunk (type + data; the CRC is not retained because
+/// normalization recomputes every CRC).
+struct PngChunk<'a> {
+    kind: [u8; 4],
+    data: &'a [u8],
+}
+
+/// Parses a PNG into (width, height, chunks).
+///
+/// Validates the 8-byte signature, chunk framing (every chunk must fit
+/// in the remaining bytes) and a well-formed first `IHDR` (13 bytes,
+/// big-endian dimensions). The trailing chunk is expected to be `IEND`,
+/// but framing errors are what matter here.
+///
+/// # Errors
+///
+/// A human-readable reason when the blob is not a well-formed PNG.
+fn parse_png(blob: &[u8]) -> Result<(u32, u32, Vec<PngChunk<'_>>), String> {
+    if blob.len() < 8 || blob[..8] != PNG_MAGIC {
+        return Err("missing PNG signature".to_owned());
+    }
+    let mut chunks = Vec::new();
+    let mut pos = 8usize;
+    let mut width = None;
+    let mut height = None;
+    while pos < blob.len() {
+        if blob.len() - pos < 12 {
+            return Err(format!("truncated chunk header at offset {pos}"));
+        }
+        let length = u32::from_be_bytes(blob[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+        let kind: [u8; 4] = blob[pos + 4..pos + 8].try_into().expect("4 bytes");
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(length)
+            .ok_or_else(|| format!("chunk length overflow at offset {pos}"))?;
+        // +4 for the chunk CRC.
+        if blob.len() - data_start < length + 4 {
+            return Err(format!(
+                "truncated chunk data for {:?} at offset {pos} (length {length})",
+                String::from_utf8_lossy(&kind)
+            ));
+        }
+        let data = &blob[data_start..data_end];
+        if chunks.is_empty() {
+            if kind != *b"IHDR" {
+                return Err(format!("first chunk is not IHDR (found {:?})", kind));
+            }
+            if length != 13 {
+                return Err(format!("IHDR length is {length}, expected 13"));
+            }
+            width = Some(u32::from_be_bytes(data[0..4].try_into().expect("4 bytes")));
+            height = Some(u32::from_be_bytes(data[4..8].try_into().expect("4 bytes")));
+        }
+        chunks.push(PngChunk { kind, data });
+        pos = data_end + 4;
+    }
+    let (width, height) = match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        _ => return Err("no IHDR chunk".to_owned()),
+    };
+    Ok((width, height, chunks))
+}
+
+/// Standard PNG CRC32 (IEEE 802.3 reflected, polynomial `0xEDB88320`)
+/// over chunk type + data, computed bitwise (no table needed at these
+/// sizes; keeps the dependency surface unchanged).
+fn png_crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in kind.iter().chain(data.iter()) {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            if crc & 1 == 1 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Rebuilds the PNG with volatile `tEXt` chunks removed and all CRCs
+/// recomputed.
+///
+/// PNG chunks are self-contained, so removing chunks preserves validity
+/// without rewriting pixel data; the result is what gets hashed and
+/// written back, making the image hash byte-reproducible (LM-009
+/// determinism decision).
+fn normalize_png(chunks: &[PngChunk<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&PNG_MAGIC);
+    for chunk in chunks {
+        if chunk.kind == *b"tEXt" {
+            let keyword_end = chunk
+                .data
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(chunk.data.len());
+            let keyword = String::from_utf8_lossy(&chunk.data[..keyword_end]);
+            if VOLATILE_PNG_TEXT_KEYS.contains(&keyword.as_ref()) {
+                continue;
+            }
+        }
+        let length = u32::try_from(chunk.data.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(&chunk.kind);
+        out.extend_from_slice(chunk.data);
+        out.extend_from_slice(&png_crc32(&chunk.kind, chunk.data).to_be_bytes());
+    }
+    out
+}
+
+/// Verifies a render job's output file and computes provenance hashes
+/// (LM-009; fails closed).
+///
+/// The output must exist, be non-empty, be a well-formed PNG whose IHDR
+/// dimensions match the request; the volatile Blender timing `tEXt`
+/// chunks are then stripped and the normalized image is written back
+/// atomically (temp file + rename) so the recorded image hash is
+/// byte-reproducible and readers never observe a partial file.
+///
+/// # Errors
+///
+/// - [`ContractError::BackendFailure`] when the file is missing, empty,
+///   not a well-formed PNG, or has unexpected IHDR dimensions — a bridge
+///   "success" without a corroborating image never becomes a reported
+///   inspection;
+/// - [`ContractError::InternalFault`] when the normalized image cannot
+///   be written or the scene revision cannot be hashed.
+pub fn verify_render_output(
+    output_path: &Path,
+    scene_path: &Path,
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<RenderProvenance, ContractError> {
+    let blob = std::fs::read(output_path).map_err(|error| {
+        ContractError::backend_failure(
+            "blender",
+            format!(
+                "render output missing or unreadable '{}': {error}",
+                output_path.display()
+            ),
+        )
+    })?;
+    if blob.is_empty() {
+        return Err(ContractError::backend_failure(
+            "blender",
+            format!("render output is empty: '{}'", output_path.display()),
+        ));
+    }
+    let (width, height, chunks) = parse_png(&blob).map_err(|reason| {
+        ContractError::backend_failure(
+            "blender",
+            format!(
+                "render output is not a well-formed PNG ({reason}): '{}'",
+                output_path.display()
+            ),
+        )
+    })?;
+    if width != expected_width || height != expected_height {
+        return Err(ContractError::backend_failure(
+            "blender",
+            format!(
+                "render output IHDR is {width}x{height}, expected \
+                 {expected_width}x{expected_height}: '{}'",
+                output_path.display()
+            ),
+        ));
+    }
+    let normalized = normalize_png(&chunks);
+    let mut temp_path = output_path.as_os_str().to_os_string();
+    temp_path.push(".tmp");
+    let temp_path = PathBuf::from(temp_path);
+    std::fs::write(&temp_path, &normalized).map_err(|error| {
+        ContractError::internal_fault(format!(
+            "cannot write normalized render output '{}': {error}",
+            temp_path.display()
+        ))
+    })?;
+    std::fs::rename(&temp_path, output_path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp_path);
+        ContractError::internal_fault(format!(
+            "cannot replace render output '{}': {error}",
+            output_path.display()
+        ))
+    })?;
+    let image_sha256 = sha256_hex(&normalized);
+    let revision_sha256 = hash_file(scene_path).map_err(|error| {
+        ContractError::internal_fault(format!("scene revision could not be hashed: {error}"))
+    })?;
+    Ok(RenderProvenance {
+        image_sha256,
+        revision_sha256,
+    })
 }
 
 #[cfg(test)]
@@ -1407,6 +2071,344 @@ mod tests {
         assert_eq!(reasons.len(), 1, "one blocking check: {reasons:?}");
         assert!(reasons[0].contains("finite_coordinates"));
         assert_eq!(staged.promoted_revision(), Some(revision_hash.as_str()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------------
+    // LM-009: view rendering (builder validation, PNG normalization, output
+    // verification)
+    // -----------------------------------------------------------------------
+
+    /// A unique per-test scratch directory under the system temp dir.
+    fn unit_temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lm009-unit-{}-{}-{}",
+            tag,
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create unit test dir");
+        dir
+    }
+
+    /// One PNG chunk with a correctly computed CRC.
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&png_crc32(kind, data).to_be_bytes());
+        out
+    }
+
+    /// A `tEXt` chunk with the given keyword/value.
+    fn png_text_chunk(keyword: &str, value: &str) -> Vec<u8> {
+        let mut data = keyword.as_bytes().to_vec();
+        data.push(0);
+        data.extend_from_slice(value.as_bytes());
+        png_chunk(b"tEXt", &data)
+    }
+
+    /// A minimal well-formed RGBA PNG of the given dimensions. With
+    /// `volatile` true it carries Blender's five volatile timing `tEXt`
+    /// chunks plus one non-volatile `tEXt` chunk that must survive
+    /// normalization. IDAT content is irrelevant to the chunk walker.
+    fn test_png(width: u32, height: u32, volatile: bool) -> Vec<u8> {
+        let mut out = PNG_MAGIC.to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        // 8-bit depth, color type 6 (RGBA), compression/filter/interlace 0.
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        if volatile {
+            for (keyword, value) in [
+                ("Date", "2026-12-28T00:00:00+00:00"),
+                ("RenderTime", "00:00:01.000"),
+                ("cycles.ViewLayer.render_time", "1.0"),
+                ("cycles.ViewLayer.synchronization_time", "0.0"),
+                ("cycles.ViewLayer.total_time", "1.0"),
+            ] {
+                out.extend_from_slice(&png_text_chunk(keyword, value));
+            }
+        }
+        out.extend_from_slice(&png_text_chunk("Comment", "keep me"));
+        out.extend_from_slice(&png_chunk(b"IDAT", &[0x78, 0x9C, 0x03, 0x00]));
+        out.extend_from_slice(&png_chunk(b"IEND", &[]));
+        out
+    }
+
+    #[test]
+    fn render_device_parses_wire_tokens() {
+        assert_eq!("cpu".parse::<RenderDevice>().unwrap(), RenderDevice::Cpu);
+        assert_eq!("gpu".parse::<RenderDevice>().unwrap(), RenderDevice::Gpu);
+        assert_eq!(RenderDevice::Cpu.as_str(), "cpu");
+        assert_eq!(RenderDevice::Gpu.as_str(), "gpu");
+        let error = "CUDA".parse::<RenderDevice>().unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("device"));
+    }
+
+    #[test]
+    fn render_request_builds_valid_payload() {
+        let scene = PathBuf::from("/tmp/lm009-unit/scene.blend");
+        let output = PathBuf::from("/tmp/lm009-unit/views/front.png");
+        let request = render_request(
+            &scene,
+            RenderView::Front,
+            &output,
+            640,
+            480,
+            RenderDevice::Cpu,
+        )
+        .expect("valid args");
+        assert_eq!(request.operation, OP_VIEW_RENDER);
+        let payload = request.payload.expect("payload");
+        assert_eq!(payload["scene_path"], "/tmp/lm009-unit/scene.blend");
+        assert_eq!(payload["view"], "front");
+        assert_eq!(payload["output_path"], "/tmp/lm009-unit/views/front.png");
+        assert_eq!(payload["width_px"], 640);
+        assert_eq!(payload["height_px"], 480);
+        assert_eq!(payload["device"], "cpu");
+        // Boundary dimensions are accepted (1 and the documented maximum).
+        assert!(
+            render_request(
+                &scene,
+                RenderView::Perspective,
+                &output,
+                1,
+                MAX_DIMENSION_PX,
+                RenderDevice::Gpu
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn render_request_rejects_invalid_arguments() {
+        let scene = PathBuf::from("/tmp/lm009-unit/scene.blend");
+        let output = PathBuf::from("/tmp/lm009-unit/views/front.png");
+        // Relative scene path.
+        let error = render_request(
+            PathBuf::from("scene.blend").as_path(),
+            RenderView::Front,
+            &output,
+            8,
+            8,
+            RenderDevice::Cpu,
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("scene_path"));
+        // Relative output path.
+        let error = render_request(
+            &scene,
+            RenderView::Front,
+            PathBuf::from("front.png").as_path(),
+            8,
+            8,
+            RenderDevice::Cpu,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("output_path"));
+        // Output with a parent-dir component.
+        let error = render_request(
+            &scene,
+            RenderView::Front,
+            PathBuf::from("/tmp/lm009-unit/../escape/front.png").as_path(),
+            8,
+            8,
+            RenderDevice::Cpu,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("output_path"));
+        // Non-PNG output.
+        let error = render_request(
+            &scene,
+            RenderView::Front,
+            PathBuf::from("/tmp/lm009-unit/front.jpg").as_path(),
+            8,
+            8,
+            RenderDevice::Cpu,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(".png"));
+        // Output identical to the scene path. Reached with a .png-suffixed
+        // scene path (a scene path itself is only required to be absolute;
+        // the equality check is defense-in-depth against clobbering the
+        // revision file).
+        let png_scene = PathBuf::from("/tmp/lm009-unit/scene.png");
+        let error = render_request(
+            &png_scene,
+            RenderView::Front,
+            &png_scene,
+            8,
+            8,
+            RenderDevice::Cpu,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("scene_path"), "{error}");
+        // Dimensions outside 1..=MAX_DIMENSION_PX.
+        for (width, height) in [
+            (0, 8),
+            (8, 0),
+            (MAX_DIMENSION_PX + 1, 8),
+            (8, MAX_DIMENSION_PX + 1),
+        ] {
+            let error = render_request(
+                &scene,
+                RenderView::Top,
+                &output,
+                width,
+                height,
+                RenderDevice::Cpu,
+            )
+            .unwrap_err();
+            assert_eq!(error.category(), ErrorCategory::InvalidInput);
+            assert!(error.to_string().contains("px"), "{error}");
+        }
+    }
+
+    #[test]
+    fn png_crc32_matches_known_vector() {
+        // The IEND chunk of every PNG carries this CRC (verified against
+        // a real Blender-rendered PNG: its trailing bytes are
+        // 00 00 00 00 49 45 4E 44 AE 42 60 82).
+        assert_eq!(png_crc32(b"IEND", b""), 0xAE42_6082);
+    }
+
+    #[test]
+    fn parse_png_rejects_malformed_blobs() {
+        // Not a PNG at all.
+        assert!(parse_png(b"definitely not a png").is_err());
+        // Signature only: no IHDR means no dimensions -> malformed.
+        assert!(parse_png(&PNG_MAGIC).is_err());
+        // Truncated chunk header.
+        let mut blob = PNG_MAGIC.to_vec();
+        blob.extend_from_slice(&[0x00, 0x00, 0x00, 0x0D, b'I', b'H']);
+        assert!(parse_png(&blob).is_err());
+        // First chunk is not IHDR.
+        let mut blob = PNG_MAGIC.to_vec();
+        blob.extend_from_slice(&png_chunk(b"tEXt", b"x\0y"));
+        assert!(parse_png(&blob).is_err());
+        // IHDR with the wrong length.
+        let mut blob = PNG_MAGIC.to_vec();
+        blob.extend_from_slice(&png_chunk(b"IHDR", &[0u8; 12]));
+        assert!(parse_png(&blob).is_err());
+        // Truncated chunk data.
+        let mut blob = test_png(4, 4, false);
+        blob.truncate(blob.len() - 3);
+        assert!(parse_png(&blob).is_err());
+    }
+
+    #[test]
+    fn normalize_png_strips_volatile_text_and_preserves_the_rest() {
+        let original = test_png(8, 6, true);
+        let (width, height, chunks) = parse_png(&original).expect("well-formed");
+        assert_eq!((width, height), (8, 6));
+        let normalized = normalize_png(&chunks);
+
+        // The normalized blob re-parses with identical dimensions.
+        let (width2, height2, chunks2) = parse_png(&normalized).expect("normalized is well-formed");
+        assert_eq!((width2, height2), (8, 6));
+
+        // No volatile keyword survives; the non-volatile tEXt chunk does.
+        let mut text_keywords = Vec::new();
+        for chunk in &chunks2 {
+            if chunk.kind == *b"tEXt" {
+                let end = chunk
+                    .data
+                    .iter()
+                    .position(|b| *b == 0)
+                    .unwrap_or(chunk.data.len());
+                text_keywords.push(String::from_utf8_lossy(&chunk.data[..end]).into_owned());
+            }
+        }
+        for keyword in VOLATILE_PNG_TEXT_KEYS {
+            assert!(
+                !text_keywords.iter().any(|k| k == keyword),
+                "{keyword} survived"
+            );
+        }
+        assert!(
+            text_keywords.iter().any(|k| k == "Comment"),
+            "Comment tEXt must survive"
+        );
+
+        // Every CRC in the normalized output is recomputed correctly: the
+        // trailing IEND chunk carries the canonical PNG CRC.
+        assert!(normalized.ends_with(&png_chunk(b"IEND", &[])));
+
+        // Normalization is idempotent and deterministic.
+        let (_, _, chunks3) = parse_png(&normalized).expect("re-parse");
+        assert_eq!(normalize_png(&chunks3), normalized);
+    }
+
+    #[test]
+    fn verify_render_output_normalizes_and_hashes() {
+        let root = unit_temp_dir("verify-ok");
+        let scene = root.join("scene.blend");
+        let output = root.join("front.png");
+        std::fs::write(&scene, b"revision bytes").unwrap();
+        std::fs::write(&output, test_png(8, 8, true)).unwrap();
+
+        let provenance = verify_render_output(&output, &scene, 8, 8).expect("valid output");
+
+        // The image hash is the digest of the normalized file on disk.
+        let on_disk = std::fs::read(&output).unwrap();
+        assert_eq!(provenance.image_sha256, sha256_hex(&on_disk));
+        assert!(
+            !on_disk.windows(4).any(|w| w == b"Date"),
+            "volatile chunk on disk"
+        );
+        assert!(
+            on_disk.windows(7).any(|w| w == b"Comment"),
+            "Comment chunk on disk"
+        );
+        // The revision hash is the digest of the scene file (revision
+        // association, LM-009 acceptance).
+        assert_eq!(provenance.revision_sha256, sha256_hex(b"revision bytes"));
+
+        // Re-running over the normalized file is stable (idempotent hash).
+        let again = verify_render_output(&output, &scene, 8, 8).expect("idempotent");
+        assert_eq!(again.image_sha256, provenance.image_sha256);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_render_output_fails_closed() {
+        let root = unit_temp_dir("verify-fail");
+        let scene = root.join("scene.blend");
+        std::fs::write(&scene, b"revision bytes").unwrap();
+
+        // Missing output file.
+        let error = verify_render_output(&root.join("nope.png"), &scene, 8, 8).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::BackendFailure);
+        assert!(error.to_string().contains("missing or unreadable"));
+
+        // Empty output file.
+        let empty = root.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        let error = verify_render_output(&empty, &scene, 8, 8).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::BackendFailure);
+        assert!(error.to_string().contains("empty"));
+
+        // Garbage bytes with a PNG-like prefix.
+        let garbage = root.join("garbage.png");
+        std::fs::write(&garbage, b"\x89PNG\r\n\x1a\nnot chunks").unwrap();
+        let error = verify_render_output(&garbage, &scene, 8, 8).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::BackendFailure);
+        assert!(error.to_string().contains("well-formed PNG"));
+
+        // Valid PNG but wrong IHDR dimensions.
+        let wrong = root.join("wrong.png");
+        std::fs::write(&wrong, test_png(7, 7, false)).unwrap();
+        let error = verify_render_output(&wrong, &scene, 8, 8).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::BackendFailure);
+        assert!(error.to_string().contains("7x7"), "{error}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
