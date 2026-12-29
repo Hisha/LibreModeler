@@ -1,9 +1,11 @@
 //! LibreModeler command-line interface (LM-005; DESIGN.md 12.2).
 //!
 //! Deterministic headless commands: `project init`, `project validate`,
-//! `backend inspect`, `run status` and `run cancel`. Structured results
-//! are written to stdout as JSON; diagnostics, logs and usage errors go
-//! to stderr so structured output is never contaminated (DESIGN.md 12.2).
+//! `backend inspect`, `run status`, `run cancel` and `run workflow` (the
+//! LM-010 deterministic model → inspect → save vertical slice). Structured
+//! results are written to stdout as JSON; diagnostics, logs and usage
+//! errors go to stderr so structured output is never contaminated
+//! (DESIGN.md 12.2).
 //!
 //! Exit codes: `0` success, `1` operational error (JSON error envelope on
 //! stdout), `2` usage error (diagnostics on stderr, help reprinted).
@@ -15,6 +17,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use libremodeler_backends::MockAdapter;
+use libremodeler_backends::blender_ops::RenderDevice;
+use libremodeler_backends::workflow::{WorkflowConfig, WorkflowFixture};
 use libremodeler_core::backend::BackendAdapter;
 use libremodeler_core::error::{ContractError, ErrorCategory};
 use libremodeler_core::id::{ProjectId, RunId};
@@ -108,6 +112,11 @@ fn run_command(args: &[String]) -> ExitCode {
         }
         Some("status") => with_help(&args[1..], &command_help("run", "status"), status_command),
         Some("cancel") => with_help(&args[1..], &command_help("run", "cancel"), cancel_command),
+        Some("workflow") => with_help(
+            &args[1..],
+            &command_help("run", "workflow"),
+            workflow_command,
+        ),
         Some(other) => usage_error(&format!("unknown 'run' command: {other}"), &help),
     }
 }
@@ -405,6 +414,104 @@ fn cancel_command(args: &[String]) -> ExitCode {
 }
 
 // ---------------------------------------------------------------------------
+// run workflow
+// ---------------------------------------------------------------------------
+
+/// `libremodeler run workflow [--project <path>] [--blender <path>]
+/// [--fixture <kind>] [--size <m>] [--width <px>] [--height <px>]
+/// [--device <cpu|gpu>]`
+///
+/// The deterministic headless model → inspect → save workflow (LM-010;
+/// DESIGN.md M1 vertical slice): builds a fixture with a staged Blender
+/// operation, measures it, evaluates the check plan and promotes the
+/// revision only when every required check passes. A rejected run leaves
+/// the previous accepted revision unchanged. No AI provider is involved.
+fn workflow_command(args: &[String]) -> ExitCode {
+    let help = command_help("run", "workflow");
+    let (flags, positional) = match parse_flags(
+        args,
+        &[
+            "project", "blender", "fixture", "size", "width", "height", "device",
+        ],
+    ) {
+        Ok(parsed) => parsed,
+        Err(err) => return usage_error(&err, &help),
+    };
+    if let Some(extra) = positional.first() {
+        return usage_error(&format!("unexpected argument '{extra}'"), &help);
+    }
+
+    let project = flag_path(&flags, "project");
+    let mut config = WorkflowConfig::new(project);
+    if let Some(blender) = flag_value(&flags, "blender") {
+        config = config.with_blender(blender);
+    }
+    if let Some(fixture) = flag_value(&flags, "fixture") {
+        match fixture.parse::<WorkflowFixture>() {
+            Ok(value) => config = config.with_fixture(value),
+            Err(err) => return usage_error(&err, &help),
+        }
+    }
+    if let Some(size) = flag_value(&flags, "size") {
+        match size.parse::<f64>() {
+            Ok(value) => config = config.with_size(value),
+            Err(_) => {
+                return usage_error(
+                    &format!("'--size' expects a number of meters, got '{size}'"),
+                    &help,
+                );
+            }
+        }
+    }
+    if let Some(width) = flag_value(&flags, "width") {
+        match width.parse::<u32>() {
+            Ok(value) => config.render_width_px = value,
+            Err(_) => {
+                return usage_error(
+                    &format!("'--width' expects a pixel count, got '{width}'"),
+                    &help,
+                );
+            }
+        }
+    }
+    if let Some(height) = flag_value(&flags, "height") {
+        match height.parse::<u32>() {
+            Ok(value) => config.render_height_px = value,
+            Err(_) => {
+                return usage_error(
+                    &format!("'--height' expects a pixel count, got '{height}'"),
+                    &help,
+                );
+            }
+        }
+    }
+    if let Some(device) = flag_value(&flags, "device") {
+        match device {
+            "cpu" => config.render_device = RenderDevice::Cpu,
+            "gpu" => config.render_device = RenderDevice::Gpu,
+            other => {
+                return usage_error(
+                    &format!("unknown device '{other}'; expected 'cpu' or 'gpu'"),
+                    &help,
+                );
+            }
+        }
+    }
+
+    // Progress logs go to stderr (inside the workflow); the structured
+    // report is the single stdout JSON document. Both outcomes (accepted
+    // and rejected) exit 0: a rejection is recorded evidence, not an
+    // operational error.
+    match libremodeler_backends::workflow::run(&config) {
+        Ok(report) => {
+            print_json(&serde_json::to_value(&report).expect("report serializes"));
+            ExitCode::SUCCESS
+        }
+        Err(err) => operational(&envelope(err.category(), err.to_string())),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Argument parsing and output helpers
 // ---------------------------------------------------------------------------
 
@@ -520,6 +627,8 @@ Commands:
       Show run state, budget and persisted events
   run cancel --project <path> --run <id>
       Cancel a run (durable marker; idempotent)
+  run workflow [OPTIONS]
+      Deterministic headless model -> inspect -> save workflow (no AI)
 
 Options:
   -h, --help      Print help
@@ -573,6 +682,7 @@ Run 'libremodeler backend inspect --help' for command details.
 Commands:
   status [OPTIONS]        Show run state, budget and persisted events
   cancel --run <id>       Cancel a run (durable marker; idempotent)
+  workflow [OPTIONS]      Deterministic headless model -> inspect -> save
 
 Options:
   -h, --help  Print this help
@@ -651,6 +761,35 @@ runs; rejected on other terminal states.
 Output (stdout JSON): {\"run_id\", \"state\", \"cancellation_requested\"}.
 Exit codes: 0 cancelled (or already cancelled), 1 terminal/missing run,
 2 usage.
+"
+        .to_owned(),
+        ("run", "workflow") => "Usage:
+  libremodeler run workflow [OPTIONS]
+
+Options:
+  --project <path>    Project root (default: '.')
+  --blender <path>    Blender executable (default: resolve via the
+                      LIBREMODELOR_BLENDER environment variable, then PATH)
+  --fixture <kind>    Fixture to build: cube (default), open_plane,
+                      nonfinite_cube
+  --size <meters>     Fixture size in meters (default: 1.0)
+  --width <pixels>    Inspection render width (default: 256)
+  --height <pixels>   Inspection render height (default: 192)
+  --device <cpu|gpu>  Render device (default: cpu)
+  -h, --help          Print this help
+
+Builds the fixture with a staged Blender operation, saves it, reopens and
+measures it, evaluates the check plan (bounds, dimensions, finite
+coordinates, manifold; self-intersection is a declared capability gap) and
+promotes the revision only when every required check passes. A rejected run
+copies/renders/saves nothing and leaves the previous accepted revision
+unchanged. An accepted revision is materialized under revisions/<id>/ with
+seven inspection renders. Writes runs/<run-id>/report.json. No AI provider
+is involved (deterministic baseline).
+Output (stdout JSON): the workflow report {\"outcome\", \"revision\",
+\"measurements\", \"checks\", \"versions\", \"warnings\", ...}.
+Exit codes: 0 accepted or rejected (recorded evidence), 1 operational
+(missing project/Blender, bridge failure), 2 usage.
 "
         .to_owned(),
         _ => unreachable!("commands are dispatched from fixed literals"),

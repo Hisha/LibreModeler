@@ -425,7 +425,10 @@ pub fn inspect_request(
 
 /// Lower-case wire token for a [`RenderView`] (the bridge view
 /// vocabulary; exactly the seven core variants — LM-009).
-fn render_view_token(view: RenderView) -> &'static str {
+/// The lower-case wire token of a view (also used as the inspection image
+/// file stem by the deterministic workflow, LM-010).
+#[must_use]
+pub fn render_view_token(view: RenderView) -> &'static str {
     match view {
         RenderView::Front => "front",
         RenderView::Back => "back",

@@ -428,6 +428,16 @@ fn usage_errors_exit_two_with_empty_stdout() {
         &["run", "cancel"], // missing required --run
         &["run", "status", "--bogus", "x"],
         &["project", "init", "--id"], // flag without value
+        // LM-010 `run workflow` flag validation (all fail before the
+        // workflow touches the project or Blender, so these are hermetic).
+        &["run", "workflow", "--fixture", "bogus"],
+        &["run", "workflow", "--device", "tpu"],
+        &["run", "workflow", "--size", "abc"],
+        &["run", "workflow", "--width", "abc"],
+        &["run", "workflow", "--height", "-3"],
+        &["run", "workflow", "--bogus", "x"],
+        &["run", "workflow", "extra"],
+        &["run", "workflow", "--fixture"], // flag without value
     ];
     for args in cases {
         let out = run_cli(args);
@@ -456,6 +466,7 @@ fn command_help_exits_zero_with_usage() {
         vec!["backend", "inspect", "--help"],
         vec!["run", "status", "--help"],
         vec!["run", "cancel", "--help"],
+        vec!["run", "workflow", "--help"],
     ] {
         let out = run_cli(&args);
         assert_exit(&out, 0);
@@ -466,4 +477,126 @@ fn command_help_exits_zero_with_usage() {
         );
         assert!(stderr_of(&out).is_empty(), "help for {args:?} wrote stderr");
     }
+}
+
+// ---------------------------------------------------------------------------
+// LM-010 `run workflow`: operational errors and the real-Blender happy path
+// ---------------------------------------------------------------------------
+
+/// Resolves the real Blender executable or skips the test loudly.
+fn resolve_blender_or_skip() -> Option<PathBuf> {
+    match libremodeler_backends::BlenderConfig::new().resolve_executable() {
+        Ok(executable) => Some(executable),
+        Err(error) => {
+            eprintln!(
+                "LM-010 SKIP: no Blender executable available on this machine \
+                 ({error}); the real-Blender CLI workflow test did NOT run."
+            );
+            None
+        }
+    }
+}
+
+#[test]
+fn workflow_missing_project_exits_one_with_json_envelope() {
+    // An existing but uninitialized directory: the workflow must fail when it
+    // opens the project — before resolving Blender or writing any run state.
+    let tmp = TempDir::new("wf-noproject");
+    let out = run_cli(&["run", "workflow", "--project", tmp.path().to_str().unwrap()]);
+    assert_exit(&out, 1);
+    let stdout = stdout_of(&out);
+    let value: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("stdout is not documented JSON: {err}\nstdout: {stdout}"));
+    assert_eq!(value["category"], json!("invalid_input"));
+    assert!(
+        value["detail"]
+            .as_str()
+            .is_some_and(|detail| !detail.is_empty()),
+        "the envelope carries a non-empty detail"
+    );
+    assert!(
+        stderr_of(&out).contains("error:"),
+        "the operational error is also logged to stderr"
+    );
+}
+
+#[test]
+fn workflow_missing_blender_exits_one_with_json_envelope() {
+    let (_tmp, root) = create_project("wf-noblender");
+    // An explicit, nonexistent executable is reported clearly before any run
+    // state is written (M1 exit evidence: "missing Blender reported clearly").
+    // The path is bogus, so this stays hermetic regardless of any system
+    // Blender.
+    let out = run_cli(&[
+        "run",
+        "workflow",
+        "--project",
+        root.to_str().unwrap(),
+        "--blender",
+        "/nonexistent/lm010-blender-executable",
+    ]);
+    assert_exit(&out, 1);
+    let stdout = stdout_of(&out);
+    let value: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("stdout is not documented JSON: {err}\nstdout: {stdout}"));
+    assert_eq!(value["category"], json!("invalid_input"));
+    let detail = value["detail"].as_str().expect("detail is a string");
+    assert!(
+        detail.contains("executable"),
+        "the error names the executable field: {detail}"
+    );
+    assert!(
+        detail.contains("does not exist"),
+        "the error says the path does not exist: {detail}"
+    );
+    // The project is untouched and still validates (no partial run/revision).
+    let validate = run_cli(&["project", "validate", "--project", root.to_str().unwrap()]);
+    assert_exit(&validate, 0);
+}
+
+#[test]
+fn workflow_real_blender_end_to_end_via_cli() {
+    let Some(executable) = resolve_blender_or_skip() else {
+        return;
+    };
+    let (_tmp, root) = create_project("wf-real");
+    // The documented command sequence (docs/workflow.md): initialize a
+    // project, then run the deterministic workflow headlessly — no AI
+    // provider. Small renders keep the CLI test fast.
+    let out = run_cli(&[
+        "run",
+        "workflow",
+        "--project",
+        root.to_str().unwrap(),
+        "--blender",
+        executable.to_str().unwrap(),
+        "--width",
+        "96",
+        "--height",
+        "72",
+    ]);
+    assert_exit(&out, 0);
+    let stdout = stdout_of(&out);
+    let value: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("stdout is not documented JSON: {err}\nstdout: {stdout}"));
+    // The report is the single stdout JSON document (progress logs are on
+    // stderr).
+    assert_eq!(value["outcome"], json!("accepted"));
+    assert_eq!(value["run_id"], json!("run-000001"));
+    assert_eq!(value["scene_reopened"], json!(true));
+    let revision = &value["revision"];
+    assert_eq!(revision["revision_id"], json!("rev-000001"));
+    assert_eq!(revision["parent_revision"], Value::Null);
+    assert!(
+        revision["native_file_sha256"]
+            .as_str()
+            .is_some_and(|hash| hash.len() == 64),
+        "the native file carries a SHA-256 digest"
+    );
+    let renders = revision["renders"].as_array().expect("renders is an array");
+    assert_eq!(renders.len(), 7, "seven inspection views are rendered");
+    assert!(
+        stderr_of(&out).contains("workflow:"),
+        "progress logs are written to stderr, not stdout"
+    );
 }

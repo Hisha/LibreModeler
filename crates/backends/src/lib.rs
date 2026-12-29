@@ -26,12 +26,17 @@
 //!   plain data outside core.
 //! - [`contract_tests`]: the shared backend contract suite that every
 //!   adapter must pass.
+//! - [`workflow`]: the deterministic headless model → inspect → save
+//!   workflow (LM-010; DESIGN.md M1 vertical slice): staged Blender
+//!   operations, geometry checks, the promotion gate, inspection renders
+//!   and the run report — no AI provider involved.
 
 pub mod blender;
 pub mod blender_ops;
 pub mod contract_tests;
 pub mod extensions;
 pub mod mock;
+pub mod workflow;
 
 pub use blender::{
     BRIDGE_OPERATIONS, BRIDGE_PROTOCOL_VERSION, BRIDGE_SCRIPT, BlenderConfig, BlenderVersion,

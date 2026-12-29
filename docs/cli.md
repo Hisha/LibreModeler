@@ -1,14 +1,19 @@
 # Command-line interface
 
-**Implements:** LM-005 (DESIGN.md sections 11.3, 12.2, 13).
-**Code:** `crates/cli/src/main.rs`.
+**Implements:** LM-005 (DESIGN.md sections 11.3, 12.2, 13); LM-010 adds
+`run workflow` (DESIGN.md M1 vertical slice).
+**Code:** `crates/cli/src/main.rs`, `crates/backends/src/workflow.rs`.
 **Run lifecycle:** `docs/run-state-machine.md`.
+**Workflow:** `docs/workflow.md`.
 **Contract rules:** `docs/contract-compatibility.md`.
 
 This document is normative for the LM-005 command surface: command syntax,
 exit codes, and the exact shapes of the structured output. The CLI is
-deterministic and headless; at milestone M0 the only compiled-in backend is
-the synthetic mock (DESIGN.md 8.3), so every backend result is synthetic.
+deterministic and headless. The LM-005 backend commands operate on the
+synthetic mock (DESIGN.md 8.3), so their backend results are synthetic; the
+LM-010 `run workflow` command (section 3.6) instead drives a real Blender
+runtime headlessly and is the deterministic baseline described in
+`docs/workflow.md`.
 
 ## 1. Output channels and separation
 
@@ -162,6 +167,102 @@ LM-005 has no run-start command: runs are created and driven by the core
 engine (covered by `crates/core/tests/run.rs` and
 `crates/backends/tests/run_engine_mock.rs`), and the CLI observes, reports
 and cancels them.
+
+### 3.6 `run workflow`
+
+```text
+libremodeler run workflow [OPTIONS]
+```
+
+The deterministic headless model → inspect → save workflow (LM-010; the
+DESIGN.md M1 vertical slice). It builds a fixture with a staged Blender
+operation, saves it, reopens and measures it, evaluates the geometry check
+plan and promotes the revision only when every required check passes. No AI
+provider is involved — this is the deterministic baseline. The end-to-end
+command sequence and the on-disk layout are documented in
+`docs/workflow.md`; this section is normative for the command surface.
+
+Options:
+
+| Flag | Meaning | Default |
+|------|---------|---------|
+| `--project <path>` | Project root to run against | `.` |
+| `--blender <path>` | Blender executable; otherwise resolved via `LIBREMODELOR_BLENDER`, then `PATH` | resolved |
+| `--fixture <kind>` | Fixture to build: `cube`, `open_plane`, `nonfinite_cube` | `cube` |
+| `--size <meters>` | Fixture size in meters | `1.0` |
+| `--width <pixels>` | Inspection render width | `256` |
+| `--height <pixels>` | Inspection render height | `192` |
+| `--device <cpu\|gpu>` | Render device | `cpu` |
+
+Progress logs go to stderr (inside the workflow); the structured run report
+is the single stdout JSON document. The report carries the outcome, the
+accepted revision (id, hash, native file and seven inspection renders with
+digests), measurements, per-check results, version provenance, warnings and
+reopen evidence:
+
+```json
+{
+  "contract_version": 1,
+  "outcome": "accepted",
+  "run_id": "run-000001",
+  "project_id": "my-project",
+  "fixture": {"kind": "cube", "size_m": 1.0, "object_id": "fixture"},
+  "previous_accepted_revision": null,
+  "revision": {
+    "revision_id": "rev-000001",
+    "revision_hash": "<sha256 of the native file>",
+    "parent_revision": null,
+    "native_file": "revisions/rev-000001/scene.blend",
+    "native_file_sha256": "<sha256 of the native file>",
+    "backend_version": "5.3.0",
+    "renders": [
+      {"view": "front", "path": "revisions/rev-000001/views/front.png",
+       "sha256": "<sha256>", "width_px": 256, "height_px": 192,
+       "device": "cpu", "camera": {"...": "..."}, "framing": {"...": "..."},
+       "settings": {"...": "..."}, "lighting": {"...": "..."}}
+    ]
+  },
+  "blocking_reasons": [],
+  "scene_reopened": true,
+  "measurements": {
+    "bounds_min_m": [-0.5, -0.5, -0.5], "bounds_max_m": [0.5, 0.5, 0.5],
+    "vertex_count": 8, "edge_count": 12, "face_count": 6,
+    "nonfinite_coordinate_count": 0, "boundary_edge_count": 0,
+    "nonmanifold_edge_count": 0, "loose_edge_count": 0,
+    "loose_vertex_count": 0, "connected_component_count": 1
+  },
+  "checks": [
+    {"kind": "bounds", "object_id": "fixture", "status": "pass",
+     "required": true, "measured": null, "expected": null,
+     "tolerance_m": null, "reason": null}
+  ],
+  "warnings": ["self-intersection check skipped: capability gap"],
+  "versions": {
+    "app": "libremodeler ...", "contract": 1, "bridge_protocol": 1,
+    "blender": {"major": 5, "minor": 3, "patch": 0, "raw": "5.3.0"}
+  },
+  "work_dir": "runs/run-000001/work",
+  "staged_scene": "runs/run-000001/work/scene.blend"
+}
+```
+
+The `checks` array holds one entry per evaluated check (`bounds`,
+`dimensions`, `finite_coordinates`, `manifold`, `self_intersection`);
+`status` is `pass`, `fail`, `inconclusive` or `skipped`. The
+`self_intersection` check is a declared capability gap and is always
+`skipped` (recorded as a warning), so it never blocks promotion. Every path
+is project-relative, so report references resolve from the project root.
+
+Exit codes:
+
+| Code | Meaning | stdout |
+|------|---------|--------|
+| 0 | `accepted` **or** `rejected` — a rejection is recorded evidence (blocking reasons; the previous accepted revision is unchanged), not an operational error | the run report |
+| 1 | Operational error (missing/uninitialized project, missing Blender executable, bridge failure) | JSON error envelope |
+| 2 | Usage error (unknown flag, bad fixture/size/width/height/device, extra positional, flag without value) | empty |
+
+The same report is persisted byte-identically at
+`runs/<run-id>/report.json` (see `docs/workflow.md`).
 
 ## 4. Run event shape
 
