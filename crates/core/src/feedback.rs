@@ -1105,7 +1105,7 @@ fn schedule(proposal: &CorrectionProposal, iteration: u32) -> Result<PlannedActi
 /// The canonical fingerprint of an action: operation, version and sorted
 /// (canonical) arguments. Used for repeated-action detection.
 fn action_fingerprint(action: &PlannedAction) -> String {
-    let version = action.version.map_or(0, |version| version);
+    let version = action.version.unwrap_or(0);
     let arguments = serde_json::to_string(&action.arguments).unwrap_or_else(|_| "{}".to_owned());
     format!("{}@v{version}:{arguments}", action.operation.as_str())
 }
