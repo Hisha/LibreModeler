@@ -138,7 +138,7 @@ const WHITE: [u8; 3] = [255, 255, 255];
 /// its top-left corner at `(x, y)`.
 fn canvas_with_block(x: u32, y: u32) -> Vec<u8> {
     let mut rgb = vec![0u8; SIZE as usize * SIZE as usize * 3];
-    for pixel in rgb.chunks_exact_mut(3) {
+    for pixel in rgb.as_chunks_mut::<3>().0 {
         pixel.copy_from_slice(&WHITE);
     }
     for row in y..y + BLOCK {
