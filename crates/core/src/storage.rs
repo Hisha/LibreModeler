@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 
 use crate::contracts::CONTRACT_VERSION;
 use crate::error::{ContractError, ErrorCategory};
+use crate::feedback::FeedbackRecord;
 use crate::id::{PlanId, ProjectId, RunId};
 use crate::plan::{Plan, PlanSummary};
 use crate::records::{ProjectManifest, Revision, RunRecord};
@@ -59,6 +60,14 @@ pub const PLANS_DIR: &str = "plans";
 pub const PLAN_FILE: &str = "plan.json";
 /// Name of the persisted plan summary inside a plan directory.
 pub const PLAN_SUMMARY_FILE: &str = "summary.json";
+/// Directory holding one subdirectory per feedback-loop record
+/// (`feedback/<run_id>/`; LM-014, DESIGN.md 3.5: the loop audit record).
+/// Created lazily on the first record save; deliberately not part of
+/// [`LAYOUT_DIRS`] so existing project layouts stay valid.
+pub const FEEDBACK_DIR: &str = "feedback";
+/// Name of the persisted feedback-record document inside a feedback
+/// directory.
+pub const FEEDBACK_RECORD_FILE: &str = "record.json";
 /// Layout directories created by [`ProjectStore::init`] (DESIGN.md 11.1).
 pub const LAYOUT_DIRS: [&str; 5] = ["references", REVISIONS_DIR, RUNS_DIR, "exports", "evidence"];
 
@@ -922,6 +931,68 @@ impl ProjectStore {
             });
         }
         Ok(summary)
+    }
+
+    /// Resolves the directory of feedback record `run_id` inside
+    /// `feedback/`, applying the same path-security rules as the plan
+    /// directories.
+    fn feedback_dir(&self, run_id: &RunId) -> Result<PathBuf, StorageError> {
+        check_file_stem("feedback", run_id.as_str())?;
+        Ok(self.root.join(FEEDBACK_DIR).join(run_id.as_str()))
+    }
+
+    /// Saves a feedback-loop record atomically to
+    /// `feedback/<run_id>/record.json` (LM-014: the loop audit document —
+    /// outcome, cycles, findings, interventions).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidContract`] for an invalid record,
+    /// [`StorageError::PathEscape`] for unsafe run ids and
+    /// [`StorageError::Io`] on write failures.
+    pub fn save_feedback_record(&self, record: &FeedbackRecord) -> Result<(), StorageError> {
+        record
+            .validate()
+            .map_err(|err| StorageError::InvalidContract {
+                detail: err.to_string(),
+            })?;
+        let dir = self.feedback_dir(&record.run_id)?;
+        let path = dir.join(FEEDBACK_RECORD_FILE);
+        let bytes = serde_json::to_vec_pretty(record).map_err(|err| StorageError::Io {
+            path: path.clone(),
+            detail: err.to_string(),
+        })?;
+        atomic_write(&path, &bytes)
+    }
+
+    /// Reads a feedback-loop record from `feedback/<run_id>/record.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when the record is missing,
+    /// [`StorageError::CorruptManifest`] for unreadable, future-version or
+    /// misnamed documents, and [`StorageError::Io`] on read failures.
+    pub fn load_feedback_record(&self, run_id: &RunId) -> Result<FeedbackRecord, StorageError> {
+        let dir = self.feedback_dir(run_id)?;
+        let path = dir.join(FEEDBACK_RECORD_FILE);
+        let bytes = fs::read(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => StorageError::NotFound { path: path.clone() },
+            _ => io_error(&path, err),
+        })?;
+        let record: FeedbackRecord = parse_with_migration(&path, &bytes)?;
+        record
+            .validate()
+            .map_err(|err| StorageError::InvalidContract {
+                detail: err.to_string(),
+            })?;
+        if record.run_id != *run_id {
+            let detail = format!(
+                "file content names run '{}' but '{FEEDBACK_RECORD_FILE}' was requested for run '{}'",
+                record.run_id, run_id
+            );
+            return Err(StorageError::CorruptManifest { path, detail });
+        }
+        Ok(record)
     }
 
     /// Appends events to the append-only log `runs/<run_id>/events.jsonl`.

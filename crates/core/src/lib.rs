@@ -26,6 +26,12 @@
 //! LM-008 adds geometry inspection checks (bounds, dimensions,
 //! finite coordinates, applicability-gated manifold) and the revision
 //! promotion gate in the [`checks`] module (DESIGN.md 7.3, 10).
+//!
+//! LM-014 adds the plan → execute → inspect → correct feedback loop in
+//! the [`feedback`] module (DESIGN.md 3.5, 6.4, 10.3): bounded cycles
+//! under iteration, runtime and inference budgets, numerical-only
+//! promotion, correction proposals and honest waiting/incomplete/
+//! cancelled outcomes.
 
 /// Human-readable application name.
 pub const APP_NAME: &str = "LibreModeler";
@@ -48,6 +54,7 @@ pub mod checks;
 pub mod contracts;
 pub mod error;
 pub mod evidence;
+pub mod feedback;
 pub mod id;
 pub mod operations;
 pub mod plan;
