@@ -36,9 +36,9 @@ use sha2::{Digest, Sha256};
 use crate::contracts::CONTRACT_VERSION;
 use crate::error::{ContractError, ErrorCategory};
 use crate::feedback::FeedbackRecord;
-use crate::id::{PlanId, ProjectId, RunId};
+use crate::id::{PlanId, ProjectId, ReferenceId, RunId};
 use crate::plan::{Plan, PlanSummary};
-use crate::records::{ProjectManifest, Revision, RunRecord};
+use crate::records::{ProjectManifest, Reference, Revision, RunRecord};
 use crate::run::{ActionJournal, RunEvent, RunStateRecord};
 
 /// Name of the versioned project manifest inside the project root.
@@ -81,8 +81,21 @@ pub const FEEDBACK_DIR: &str = "feedback";
 /// Name of the persisted feedback-record document inside a feedback
 /// directory.
 pub const FEEDBACK_RECORD_FILE: &str = "record.json";
+/// Directory holding reference records and imported raster content
+/// (`references/<reference_id>/`; LM-017, DESIGN.md 6.1). Part of
+/// [`LAYOUT_DIRS`] (created by `init`); per-reference subdirectories are
+/// created lazily on the first save.
+pub const REFERENCES_DIR: &str = "references";
+/// Name of the persisted reference record inside a reference directory.
+pub const REFERENCE_RECORD_FILE: &str = "record.json";
 /// Layout directories created by [`ProjectStore::init`] (DESIGN.md 11.1).
-pub const LAYOUT_DIRS: [&str; 5] = ["references", REVISIONS_DIR, RUNS_DIR, "exports", "evidence"];
+pub const LAYOUT_DIRS: [&str; 5] = [
+    REFERENCES_DIR,
+    REVISIONS_DIR,
+    RUNS_DIR,
+    "exports",
+    "evidence",
+];
 
 /// Structured storage error with a DESIGN.md 11.4 category mapping.
 #[derive(Debug)]
@@ -338,7 +351,9 @@ fn resolve_within(root: &Path, relative: &str) -> Result<PathBuf, StorageError> 
 /// Returns [`StorageError::Io`] when the temporary file cannot be written or
 /// renamed. Directory durability (fsync of the parent directory) is attempted
 /// on Unix where the platform supports it.
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+/// Crate-internal: the reference interpretation module (LM-017) copies
+/// imported raster content with the same atomic write semantics.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| io_error(parent, err))?;
     }
@@ -1066,6 +1081,143 @@ impl ProjectStore {
             return Err(StorageError::CorruptManifest { path, detail });
         }
         Ok(record)
+    }
+
+    /// Resolves the directory of reference `reference_id` inside
+    /// `references/`, applying the file-name stem safety rules (reference
+    /// ids are token-checked ids and may contain characters like `/` or
+    /// `..`).
+    ///
+    /// The directory holds the reference record ([`REFERENCE_RECORD_FILE`])
+    /// and, for raster imports (LM-017), the copied original content.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::PathEscape`] when the reference id is not
+    /// safe as a file name.
+    pub fn reference_dir(&self, reference_id: &ReferenceId) -> Result<PathBuf, StorageError> {
+        check_file_stem("reference", reference_id.as_str())?;
+        Ok(self.root.join(REFERENCES_DIR).join(reference_id.as_str()))
+    }
+
+    /// Saves a reference record atomically to
+    /// `references/<reference_id>/record.json` (LM-017: DESIGN.md 6.1
+    /// reference records with provenance).
+    ///
+    /// The reference must belong to this project (reference validation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidContract`] for invalid or foreign
+    /// references, [`StorageError::PathEscape`] for unsafe reference ids and
+    /// [`StorageError::Io`] on write failures.
+    pub fn save_reference(&self, reference: &Reference) -> Result<(), StorageError> {
+        reference.validate()?;
+        if reference.project_id != self.manifest.project_id {
+            return Err(StorageError::InvalidContract {
+                detail: "reference does not belong to this project".to_owned(),
+            });
+        }
+        let dir = self.reference_dir(&reference.reference_id)?;
+        let path = dir.join(REFERENCE_RECORD_FILE);
+        let bytes = serde_json::to_vec_pretty(reference).map_err(|err| StorageError::Io {
+            path: path.clone(),
+            detail: err.to_string(),
+        })?;
+        atomic_write(&path, &bytes)
+    }
+
+    /// Reads a reference record from `references/<reference_id>/record.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when the reference is missing,
+    /// [`StorageError::CorruptManifest`] for unreadable, future-version,
+    /// un-migratable, misnamed or foreign documents, and
+    /// [`StorageError::Io`] on read failures.
+    pub fn load_reference(&self, reference_id: &ReferenceId) -> Result<Reference, StorageError> {
+        let dir = self.reference_dir(reference_id)?;
+        let path = dir.join(REFERENCE_RECORD_FILE);
+        let bytes = fs::read(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => StorageError::NotFound { path: path.clone() },
+            _ => io_error(&path, err),
+        })?;
+        let reference: Reference = parse_with_migration(&path, &bytes)?;
+        reference.validate()?;
+        if reference.reference_id != *reference_id {
+            let detail = format!(
+                "file content names reference '{}' but '{REFERENCE_RECORD_FILE}' was requested for reference '{}'",
+                reference.reference_id, reference_id
+            );
+            return Err(StorageError::CorruptManifest { path, detail });
+        }
+        if reference.project_id != self.manifest.project_id {
+            return Err(StorageError::CorruptManifest {
+                path,
+                detail: "reference belongs to a different project".to_owned(),
+            });
+        }
+        Ok(reference)
+    }
+
+    /// Lists all reference records in `references/`, sorted by directory
+    /// name.
+    ///
+    /// Only subdirectories holding a `record.json` document are read; files
+    /// directly under `references/` and directories without a record are
+    /// user-placed content and are skipped. Corrupt, misnamed or foreign
+    /// records fail closed, mirroring [`Self::revisions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::CorruptManifest`] for unreadable,
+    /// future-version, un-migratable, misnamed or foreign reference
+    /// documents, and [`StorageError::Io`] on read failures.
+    pub fn references(&self) -> Result<Vec<Reference>, StorageError> {
+        let dir = self.root.join(REFERENCES_DIR);
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|err| io_error(&dir, err))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        entries.sort();
+        let mut references = Vec::new();
+        for path in entries {
+            if !path.is_dir() {
+                continue;
+            }
+            let record_path = path.join(REFERENCE_RECORD_FILE);
+            if !record_path.is_file() {
+                continue;
+            }
+            let bytes = fs::read(&record_path).map_err(|err| io_error(&record_path, err))?;
+            let reference: Reference = parse_with_migration(&record_path, &bytes)?;
+            reference.validate()?;
+            let stem = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if stem != reference.reference_id.as_str() {
+                let detail = format!(
+                    "directory name '{stem}' does not match reference id '{}'",
+                    reference.reference_id
+                );
+                return Err(StorageError::CorruptManifest {
+                    path: record_path,
+                    detail,
+                });
+            }
+            if reference.project_id != self.manifest.project_id {
+                return Err(StorageError::CorruptManifest {
+                    path: record_path,
+                    detail: "reference belongs to a different project".to_owned(),
+                });
+            }
+            references.push(reference);
+        }
+        Ok(references)
     }
 
     /// Appends events to the append-only log `runs/<run_id>/events.jsonl`.

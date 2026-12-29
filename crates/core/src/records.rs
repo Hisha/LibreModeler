@@ -14,12 +14,13 @@
 //! fields for data arriving from untrusted sources, because deserialization
 //! alone does not validate record invariants.
 
+use crate::backend::RenderView;
 use crate::contracts::{CONTRACT_VERSION, check_contract_version};
 use crate::error::ContractError;
-use crate::evidence::validate_relative_path;
+use crate::evidence::{validate_relative_path, validate_sha256};
 use crate::id::{ActionId, ArtifactId, ObjectId, ProjectId, ReferenceId, RevisionId, RunId};
 use crate::operations::{OperationName, OperationStatus};
-use crate::units::Transform;
+use crate::units::{Transform, validate_finite};
 use serde::{Deserialize, Serialize};
 
 /// The versioned project manifest (DESIGN.md 11.1).
@@ -258,7 +259,243 @@ impl SceneObject {
     }
 }
 
-/// A reference to external content owned by a project (DESIGN.md 11.1).
+/// How a dimension or scale value was established (DESIGN.md 6.1: "Record
+/// whether a dimension is explicit, inferred, or unknown").
+///
+/// An `Unknown` value carries no measurement: a [`DeclaredDimension`] with
+/// this provenance must leave `value_m` absent, because a drawing without a
+/// scale (or with an occluded feature) cannot establish a number and the
+/// service never invents precision (DESIGN.md 10.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DimensionProvenance {
+    /// Stated by the user or printed on the reference drawing.
+    Explicit,
+    /// Derived by the caller from other evidence.
+    Inferred,
+    /// Not established; carries no value.
+    Unknown,
+}
+
+impl DimensionProvenance {
+    /// The wire-form values of this enum.
+    pub const VALUES: [&'static str; 3] = ["explicit", "inferred", "unknown"];
+
+    /// Parses a wire-form value ([`Self::VALUES`]).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "explicit" => Some(Self::Explicit),
+            "inferred" => Some(Self::Inferred),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    /// The wire-form string of this value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Inferred => "inferred",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Maximum accepted length, in characters, of a [`DeclaredDimension`]
+/// feature label.
+pub const MAX_FEATURE_LABEL_LEN: usize = 256;
+
+/// Maximum accepted length, in characters, of a single reference note.
+pub const MAX_NOTE_LEN: usize = 2000;
+
+/// Validates a free-text label (dimension feature names, notes): non-empty
+/// after trimming, at most `max` characters, no control characters.
+fn validate_label(field: &str, value: &str, max: usize) -> Result<(), ContractError> {
+    if value.trim().is_empty() {
+        return Err(ContractError::invalid_field(field, "must not be empty"));
+    }
+    if value.chars().count() > max {
+        return Err(ContractError::invalid_field(
+            field,
+            format!("must be at most {max} characters"),
+        ));
+    }
+    if value.chars().any(|c| c.is_control()) {
+        return Err(ContractError::invalid_field(
+            field,
+            "must not contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// A dimension declared on a reference (DESIGN.md 6.1: "Record whether a
+/// dimension is explicit, inferred, or unknown").
+///
+/// Declared dimensions are caller/reference-supplied metadata; the service
+/// never measures them from image content (no OCR, no drawing interpretation
+/// — LM-017 scope boundary).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeclaredDimension {
+    /// Feature label the dimension applies to (e.g. `outer_width`); must be
+    /// non-empty after trimming, at most [`MAX_FEATURE_LABEL_LEN`] characters
+    /// and no control characters. Internal whitespace is allowed.
+    pub feature: String,
+    /// The declared value in meters; must be finite and positive when
+    /// present. Must be absent exactly when `provenance` is
+    /// [`DimensionProvenance::Unknown`] (an unknown dimension carries no
+    /// value — DESIGN.md 10.2).
+    pub value_m: Option<f64>,
+    /// Optional tolerance in meters around `value_m`; must be finite and
+    /// positive when present, and only meaningful alongside `value_m`.
+    pub tolerance_m: Option<f64>,
+    /// How the value was established.
+    pub provenance: DimensionProvenance,
+}
+
+impl DeclaredDimension {
+    /// Creates and validates a declared dimension.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::InvalidField`] for an empty or oversized
+    /// feature label, control characters in it, a non-finite or
+    /// non-positive value or tolerance, a value present with `Unknown`
+    /// provenance, a missing value for `Explicit`/`Inferred` provenance, or
+    /// a tolerance without a value.
+    pub fn try_new(
+        feature: impl Into<String>,
+        value_m: Option<f64>,
+        tolerance_m: Option<f64>,
+        provenance: DimensionProvenance,
+    ) -> Result<Self, ContractError> {
+        let feature = feature.into();
+        validate_label("feature", &feature, MAX_FEATURE_LABEL_LEN)?;
+        let dimension = Self {
+            feature,
+            value_m,
+            tolerance_m,
+            provenance,
+        };
+        dimension.validate()?;
+        Ok(dimension)
+    }
+
+    /// Re-validates the declared dimension.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_new`].
+    pub fn validate(&self) -> Result<(), ContractError> {
+        validate_label("feature", &self.feature, MAX_FEATURE_LABEL_LEN)?;
+        match self.provenance {
+            DimensionProvenance::Unknown => {
+                if self.value_m.is_some() {
+                    return Err(ContractError::invalid_field(
+                        "value_m",
+                        "must be absent when provenance is 'unknown' (no invented precision)",
+                    ));
+                }
+            }
+            DimensionProvenance::Explicit | DimensionProvenance::Inferred => {
+                let value = self.value_m.ok_or_else(|| {
+                    ContractError::invalid_field(
+                        "value_m",
+                        "must be present for provenance 'explicit' or 'inferred'",
+                    )
+                })?;
+                validate_finite("value_m", value)?;
+                if value <= 0.0 {
+                    return Err(ContractError::invalid_field("value_m", "must be positive"));
+                }
+            }
+        }
+        if let Some(tolerance) = self.tolerance_m {
+            if self.value_m.is_none() {
+                return Err(ContractError::invalid_field(
+                    "tolerance_m",
+                    "must not be present without a value",
+                ));
+            }
+            validate_finite("tolerance_m", tolerance)?;
+            if tolerance <= 0.0 {
+                return Err(ContractError::invalid_field(
+                    "tolerance_m",
+                    "must be positive",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Scale information for a reference image (DESIGN.md 6.1: "coordinate or
+/// scale information").
+///
+/// A reference without scale information carries `None`; that absence — not
+/// an `Unknown` provenance inside this struct — is the "no scale" case
+/// (DESIGN.md 6.2: "A drawing without scale cannot establish absolute
+/// dimensions").
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceScale {
+    /// Meters per pixel; must be finite and positive.
+    pub meters_per_px: f64,
+    /// How the scale was established; [`DimensionProvenance::Unknown`] is
+    /// rejected (use `None` on the reference for an unknown scale).
+    pub provenance: DimensionProvenance,
+}
+
+impl ReferenceScale {
+    /// Creates and validates a reference scale.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::InvalidField`] for a non-finite or
+    /// non-positive `meters_per_px`, or `Unknown` provenance.
+    pub fn try_new(
+        meters_per_px: f64,
+        provenance: DimensionProvenance,
+    ) -> Result<Self, ContractError> {
+        let scale = Self {
+            meters_per_px,
+            provenance,
+        };
+        scale.validate()?;
+        Ok(scale)
+    }
+
+    /// Re-validates the reference scale.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_new`].
+    pub fn validate(&self) -> Result<(), ContractError> {
+        validate_finite("meters_per_px", self.meters_per_px)?;
+        if self.meters_per_px <= 0.0 {
+            return Err(ContractError::invalid_field(
+                "meters_per_px",
+                "must be positive",
+            ));
+        }
+        if self.provenance == DimensionProvenance::Unknown {
+            return Err(ContractError::invalid_field(
+                "provenance",
+                "must not be 'unknown' (an absent scale is the unknown case)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A reference to external content owned by a project (DESIGN.md 11.1),
+/// enriched with the raster provenance fields of DESIGN.md 6.1.
+///
+/// The provenance fields (`sha256`, `media_type`, `width_px`, `height_px`,
+/// `view`, `scale`, `dimensions`, `notes`) are additive optional fields
+/// within contract v1: they are omitted from the wire form when unset and
+/// old documents keep deserializing (docs/contract-compatibility.md §4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reference {
     /// Contract version; must equal [`CONTRACT_VERSION`].
@@ -272,10 +509,42 @@ pub struct Reference {
     /// Optional human-readable label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// SHA-256 checksum (64 lowercase hex characters) of the referenced
+    /// content, recorded so external edits can be detected (DESIGN.md 6.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Media type of the referenced content, e.g. `image/png`; must be
+    /// non-empty after trimming when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    /// Pixel width of raster content; must be at least 1 when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_px: Option<u32>,
+    /// Pixel height of raster content; must be at least 1 when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_px: Option<u32>,
+    /// View label associating the reference with a front/side/top/perspective
+    /// view (DESIGN.md 6.2: views are associated with camera information
+    /// where known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<RenderView>,
+    /// Drawing scale, when known (DESIGN.md 6.1: "coordinate or scale
+    /// information").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<ReferenceScale>,
+    /// Dimensions declared on the reference, with provenance; feature labels
+    /// must be unique within the record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dimensions: Vec<DeclaredDimension>,
+    /// User-provided notes (DESIGN.md 6.1); each note must be non-empty
+    /// after trimming and at most [`MAX_NOTE_LEN`] characters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl Reference {
-    /// Creates a reference with the current contract version.
+    /// Creates a reference with the current contract version and no
+    /// provenance fields (all optional fields absent/empty).
     ///
     /// # Errors
     ///
@@ -292,6 +561,14 @@ impl Reference {
             project_id,
             uri: uri.into(),
             label,
+            sha256: None,
+            media_type: None,
+            width_px: None,
+            height_px: None,
+            view: None,
+            scale: None,
+            dimensions: Vec::new(),
+            notes: Vec::new(),
         };
         reference.validate()?;
         Ok(reference)
@@ -302,11 +579,52 @@ impl Reference {
     /// # Errors
     ///
     /// Returns [`ContractError::UnsupportedVersion`] or
-    /// [`ContractError::InvalidField`] for invalid fields.
+    /// [`ContractError::InvalidField`] for invalid fields, an invalid
+    /// checksum, duplicate dimension feature labels or an empty note.
     pub fn validate(&self) -> Result<(), ContractError> {
         check_contract_version("reference", self.contract_version)?;
         if self.uri.is_empty() {
             return Err(ContractError::invalid_field("uri", "must not be empty"));
+        }
+        if let Some(checksum) = &self.sha256 {
+            validate_sha256(checksum)?;
+        }
+        if let Some(media_type) = &self.media_type
+            && media_type.trim().is_empty()
+        {
+            return Err(ContractError::invalid_field(
+                "media_type",
+                "must not be empty",
+            ));
+        }
+        if self.width_px == Some(0) {
+            return Err(ContractError::invalid_field(
+                "width_px",
+                "must be at least 1",
+            ));
+        }
+        if self.height_px == Some(0) {
+            return Err(ContractError::invalid_field(
+                "height_px",
+                "must be at least 1",
+            ));
+        }
+        if let Some(scale) = &self.scale {
+            scale.validate()?;
+        }
+        let mut features: Vec<&str> = Vec::new();
+        for dimension in &self.dimensions {
+            dimension.validate()?;
+            if features.contains(&dimension.feature.as_str()) {
+                return Err(ContractError::invalid_field(
+                    "dimensions",
+                    format!("duplicate feature label '{}'", dimension.feature),
+                ));
+            }
+            features.push(dimension.feature.as_str());
+        }
+        for note in &self.notes {
+            validate_label("notes", note, MAX_NOTE_LEN)?;
         }
         Ok(())
     }
@@ -767,6 +1085,234 @@ mod tests {
             bad.validate(),
             Err(ContractError::InvalidField { field, .. }) if field == "uri"
         ));
+    }
+
+    fn declared_dimension() -> DeclaredDimension {
+        DeclaredDimension::try_new(
+            "outer_width",
+            Some(0.42),
+            Some(0.005),
+            DimensionProvenance::Explicit,
+        )
+        .unwrap()
+    }
+
+    fn enriched_reference() -> Reference {
+        Reference {
+            sha256: Some("a".repeat(64)),
+            media_type: Some("image/png".into()),
+            width_px: Some(640),
+            height_px: Some(480),
+            view: Some(RenderView::Front),
+            scale: Some(ReferenceScale::try_new(0.001, DimensionProvenance::Explicit).unwrap()),
+            dimensions: vec![declared_dimension()],
+            notes: vec!["front elevation".into()],
+            ..reference_record()
+        }
+    }
+
+    #[test]
+    fn reference_enriched_fields_round_trip() {
+        let reference = enriched_reference();
+        reference.validate().unwrap();
+        let value = serde_json::to_value(&reference).unwrap();
+        assert_eq!(value["sha256"].as_str(), Some("a".repeat(64).as_str()));
+        assert_eq!(value["media_type"].as_str(), Some("image/png"));
+        assert_eq!(value["width_px"].as_u64(), Some(640));
+        assert_eq!(value["height_px"].as_u64(), Some(480));
+        assert_eq!(value["view"].as_str(), Some("front"));
+        assert_eq!(value["scale"]["meters_per_px"].as_f64(), Some(0.001));
+        assert_eq!(value["scale"]["provenance"].as_str(), Some("explicit"));
+        assert_eq!(
+            value["dimensions"][0]["feature"].as_str(),
+            Some("outer_width")
+        );
+        assert_eq!(value["dimensions"][0]["value_m"].as_f64(), Some(0.42));
+        assert_eq!(
+            value["dimensions"][0]["provenance"].as_str(),
+            Some("explicit")
+        );
+        assert_eq!(value["notes"][0].as_str(), Some("front elevation"));
+        let decoded: Reference = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded, reference);
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), value);
+    }
+
+    #[test]
+    fn reference_minimal_wire_form_omits_new_fields() {
+        let value = serde_json::to_value(reference_record()).unwrap();
+        for field in [
+            "sha256",
+            "media_type",
+            "width_px",
+            "height_px",
+            "view",
+            "scale",
+            "dimensions",
+            "notes",
+        ] {
+            assert!(
+                value.get(field).is_none(),
+                "field '{field}' must be omitted when unset"
+            );
+        }
+        let decoded: Reference = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, reference_record());
+    }
+
+    #[test]
+    fn declared_dimension_unknown_carries_no_value() {
+        let unknown =
+            DeclaredDimension::try_new("depth", None, None, DimensionProvenance::Unknown).unwrap();
+        unknown.validate().unwrap();
+        // A value with unknown provenance would be invented precision.
+        let invented =
+            DeclaredDimension::try_new("depth", Some(0.1), None, DimensionProvenance::Unknown);
+        assert!(matches!(
+            invented,
+            Err(ContractError::InvalidField { field, .. }) if field == "value_m"
+        ));
+        // Explicit/inferred provenance requires a value.
+        let missing =
+            DeclaredDimension::try_new("depth", None, None, DimensionProvenance::Explicit);
+        assert!(matches!(
+            missing,
+            Err(ContractError::InvalidField { field, .. }) if field == "value_m"
+        ));
+    }
+
+    #[test]
+    fn declared_dimension_validation() {
+        // Non-positive values are rejected as invalid fields.
+        for value in [0.0, -1.0] {
+            let bad =
+                DeclaredDimension::try_new("w", Some(value), None, DimensionProvenance::Explicit);
+            assert!(
+                matches!(bad, Err(ContractError::InvalidField { .. })),
+                "value {value} rejected"
+            );
+        }
+        // Non-finite values are rejected as non-finite numbers.
+        for value in [f64::NAN, f64::INFINITY] {
+            let bad =
+                DeclaredDimension::try_new("w", Some(value), None, DimensionProvenance::Explicit);
+            assert!(
+                matches!(bad, Err(ContractError::NonFiniteNumber { .. })),
+                "value {value} rejected"
+            );
+        }
+        // Tolerance must be positive and finite, and requires a value.
+        let bad_tolerance =
+            DeclaredDimension::try_new("w", Some(1.0), Some(0.0), DimensionProvenance::Explicit);
+        assert!(matches!(
+            bad_tolerance,
+            Err(ContractError::InvalidField { .. })
+        ));
+        let orphan_tolerance =
+            DeclaredDimension::try_new("w", None, Some(0.01), DimensionProvenance::Unknown);
+        assert!(matches!(
+            orphan_tolerance,
+            Err(ContractError::InvalidField { field, .. }) if field == "tolerance_m"
+        ));
+        // Feature labels: empty, oversized and control characters rejected.
+        for feature in [
+            "",
+            "   ",
+            &"a".repeat(MAX_FEATURE_LABEL_LEN + 1),
+            "we\u{0007}ird",
+        ] {
+            let bad =
+                DeclaredDimension::try_new(feature, Some(1.0), None, DimensionProvenance::Explicit);
+            assert!(
+                matches!(bad, Err(ContractError::InvalidField { .. })),
+                "feature {feature:?} rejected"
+            );
+        }
+        // Internal whitespace is allowed.
+        DeclaredDimension::try_new(
+            "outer width",
+            Some(1.0),
+            None,
+            DimensionProvenance::Inferred,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn reference_scale_validation() {
+        for meters_per_px in [0.0, -0.001] {
+            let bad = ReferenceScale::try_new(meters_per_px, DimensionProvenance::Explicit);
+            assert!(matches!(bad, Err(ContractError::InvalidField { .. })));
+        }
+        for meters_per_px in [f64::NAN, f64::INFINITY] {
+            let bad = ReferenceScale::try_new(meters_per_px, DimensionProvenance::Explicit);
+            assert!(matches!(bad, Err(ContractError::NonFiniteNumber { .. })));
+        }
+        // Unknown provenance is rejected; an absent scale is the unknown case.
+        let unknown = ReferenceScale::try_new(0.001, DimensionProvenance::Unknown);
+        assert!(matches!(
+            unknown,
+            Err(ContractError::InvalidField { field, .. }) if field == "provenance"
+        ));
+        ReferenceScale::try_new(0.001, DimensionProvenance::Inferred).unwrap();
+    }
+
+    #[test]
+    fn reference_validate_checks_enriched_fields() {
+        // Invalid checksum.
+        let bad_sha = Reference {
+            sha256: Some("not-a-checksum".into()),
+            ..reference_record()
+        };
+        assert!(matches!(
+            bad_sha.validate(),
+            Err(ContractError::InvalidField { .. })
+        ));
+        // Empty media type, zero pixel dimensions.
+        let empty_media = Reference {
+            media_type: Some("  ".into()),
+            ..reference_record()
+        };
+        assert!(matches!(
+            empty_media.validate(),
+            Err(ContractError::InvalidField { .. })
+        ));
+        let zero_width = Reference {
+            width_px: Some(0),
+            ..reference_record()
+        };
+        assert!(matches!(
+            zero_width.validate(),
+            Err(ContractError::InvalidField { field, .. }) if field == "width_px"
+        ));
+        // Duplicate dimension feature labels.
+        let duplicate = Reference {
+            dimensions: vec![
+                declared_dimension(),
+                DeclaredDimension::try_new(
+                    "outer_width",
+                    Some(0.5),
+                    None,
+                    DimensionProvenance::Inferred,
+                )
+                .unwrap(),
+            ],
+            ..reference_record()
+        };
+        assert!(matches!(
+            duplicate.validate(),
+            Err(ContractError::InvalidField { field, .. }) if field == "dimensions"
+        ));
+        // Empty note.
+        let empty_note = Reference {
+            notes: vec!["  ".into()],
+            ..reference_record()
+        };
+        assert!(matches!(
+            empty_note.validate(),
+            Err(ContractError::InvalidField { .. })
+        ));
+        enriched_reference().validate().unwrap();
     }
 
     #[test]

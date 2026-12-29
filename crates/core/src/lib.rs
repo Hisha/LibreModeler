@@ -39,6 +39,17 @@
 //! uncertain outcomes, hash-based external-edit detection with explicit
 //! import, stale-lock recovery and safe temp-file cleanup. Nothing here
 //! silently repairs or deletes user assets.
+//!
+//! LM-017 adds reference interpretation in the [`interpret`] module
+//! (DESIGN.md 6.1, 6.2, 10; ADR 0008): decode-free raster reference import
+//! with checksum, media type, pixel dimensions, view labels, scale and
+//! dimension provenance; explicit/inferred/unknown constraint consensus
+//! with conflict detection and clarification requests; and deterministic
+//! aligned silhouette comparison where projection and scale are known
+//! (uncalibrated comparisons are inconclusive and never establish absolute
+//! dimensions). Reference records are persisted via
+//! [`ProjectStore::save_reference`]/[`ProjectStore::load_reference`]/
+//! [`ProjectStore::references`].
 
 /// Human-readable application name.
 pub const APP_NAME: &str = "LibreModeler";
@@ -63,6 +74,7 @@ pub mod error;
 pub mod evidence;
 pub mod feedback;
 pub mod id;
+pub mod interpret;
 pub mod operations;
 pub mod plan;
 pub mod provider;
@@ -92,6 +104,14 @@ pub use id::{
     ActionId, ArtifactId, AssumptionId, ConstraintId, ImageId, MAX_ID_LEN, ObjectId, PlanId,
     PlanStepId, ProjectId, ReferenceId, RevisionId, RunId,
 };
+pub use interpret::{
+    ClaimSource, ComparisonVerdict, DimensionClaim, InterpretError, InterpretationConflict,
+    InterpretationInput, InterpretationReport, MAX_RASTER_REFERENCE_BYTES, RasterImportReport,
+    RasterImportSpec, RasterMedia, ResolvedDimension, SilhouetteComparison,
+    SilhouetteComparisonRequest, SilhouetteFrame, SilhouetteInconclusiveReason,
+    SilhouetteMeasurements, SilhouetteSource, compare_silhouettes, import_raster_reference,
+    interpret_references,
+};
 pub use operations::{
     Measurement, OperationName, OperationRequest, OperationResult, OperationStatus,
 };
@@ -110,7 +130,8 @@ pub use provider::{
     SchemaKind, ToolSchema,
 };
 pub use records::{
-    ActionRecord, ArtifactRecord, ProjectManifest, Reference, Revision, RunRecord, SceneObject,
+    ActionRecord, ArtifactRecord, DeclaredDimension, DimensionProvenance, MAX_FEATURE_LABEL_LEN,
+    MAX_NOTE_LEN, ProjectManifest, Reference, ReferenceScale, Revision, RunRecord, SceneObject,
 };
 pub use registry::{
     FieldKind, FieldSpec, InputSchema, OperationDefinition, OperationEffect, OperationRegistry,

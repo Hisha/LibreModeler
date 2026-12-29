@@ -10,11 +10,11 @@
 //!   canonical conventions and conversions at the integration boundary.
 
 use libremodeler_core::{
-    ActionRecord, ArtifactRecord, BackendDescriptor, ContractError, ErrorCategory, EvidenceKind,
-    EvidenceRef, ExportResult, InspectionReport, ObjectId, OperationDefinition, OperationName,
-    OperationRequest, OperationResult, Plan, PlanSummary, ProjectId, ProjectManifest, Reference,
-    RenderArtifact, Revision, RunEvent, RunRecord, RunState, RunStateRecord, SceneObject,
-    Transform, Vector3,
+    ActionRecord, ArtifactRecord, BackendDescriptor, ContractError, DeclaredDimension,
+    DimensionProvenance, ErrorCategory, EvidenceKind, EvidenceRef, ExportResult, InspectionReport,
+    ObjectId, OperationDefinition, OperationName, OperationRequest, OperationResult, Plan,
+    PlanSummary, ProjectId, ProjectManifest, Reference, ReferenceScale, RenderArtifact, RenderView,
+    Revision, RunEvent, RunRecord, RunState, RunStateRecord, SceneObject, Transform, Vector3,
 };
 use serde_json::{Value, json};
 
@@ -309,6 +309,48 @@ fn lm013_plan_fixtures_round_trip() {
         vec![libremodeler_core::PlanStepId::new("step-000001").unwrap()],
         "a pending step may reference a completed step"
     );
+}
+
+#[test]
+fn lm017_reference_import_fixture_round_trip() {
+    // LM-017 enriches the Reference contract additively within v1; the
+    // imported-reference fixture is normative (docs/contract-compatibility.md
+    // section 3).
+    let reference = round_trip("reference_imported.json", |v: &Reference| v.validate());
+    assert_eq!(reference.reference_id.as_str(), "ref-front-view");
+    assert_eq!(reference.uri, "references/ref-front-view/front-view.png");
+    assert_eq!(
+        reference.sha256.as_deref(),
+        Some("c7f28afc24a9a0de94dd5ed509e89d842beda4f9a7fe4f039b23f5c75f8cfcdf")
+    );
+    assert_eq!(reference.media_type.as_deref(), Some("image/png"));
+    assert_eq!(reference.width_px, Some(1200));
+    assert_eq!(reference.height_px, Some(900));
+    assert_eq!(reference.view, Some(RenderView::Front));
+    assert_eq!(
+        reference.scale,
+        Some(ReferenceScale {
+            meters_per_px: 0.002,
+            provenance: DimensionProvenance::Explicit,
+        })
+    );
+    assert_eq!(reference.dimensions.len(), 2);
+    assert_eq!(
+        reference.dimensions[0],
+        DeclaredDimension {
+            feature: "outer_width".to_owned(),
+            value_m: Some(0.42),
+            tolerance_m: Some(0.005),
+            provenance: DimensionProvenance::Explicit,
+        }
+    );
+    // An unknown dimension carries no value (no invented precision).
+    assert_eq!(reference.dimensions[1].value_m, None);
+    assert_eq!(
+        reference.dimensions[1].provenance,
+        DimensionProvenance::Unknown
+    );
+    assert_eq!(reference.notes.len(), 1);
 }
 
 #[test]
