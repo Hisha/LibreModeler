@@ -56,6 +56,7 @@ pub mod registry;
 pub mod run;
 pub mod storage;
 pub mod units;
+pub mod vision;
 
 pub use backend::{
     BackendAdapter, CancellationToken, ExecutionContext, ExportRequest, ExportResult, HealthStatus,
@@ -72,7 +73,7 @@ pub use contracts::{CONTRACT_VERSION, check_contract_version};
 pub use error::{ContractError, ErrorCategory};
 pub use evidence::{EvidenceKind, EvidenceRef};
 pub use id::{
-    ActionId, ArtifactId, MAX_ID_LEN, ObjectId, ProjectId, ReferenceId, RevisionId, RunId,
+    ActionId, ArtifactId, ImageId, MAX_ID_LEN, ObjectId, ProjectId, ReferenceId, RevisionId, RunId,
 };
 pub use operations::{
     Measurement, OperationName, OperationRequest, OperationResult, OperationStatus,
@@ -101,6 +102,12 @@ pub use units::{
     Axis, COORDINATE_HANDINESS, COORDINATE_UP_AXIS, Handedness, MILLIMETERS_PER_METER, Transform,
     Vector3, degrees_to_radians, meters_to_millimeters, millimeters_to_meters, radians_to_degrees,
     validate_finite,
+};
+pub use vision::{
+    InconclusiveObservation, InconclusiveReason, OBSERVATION_SCHEMA_NAME, ObservationError,
+    ObservationImage, ObservationImageRole, ObservationOutcome, ObservationProviderInfo,
+    ObservationReport, ObservationRequest, VisualObservation, VisualObservationService,
+    observation_schema,
 };
 
 #[cfg(test)]

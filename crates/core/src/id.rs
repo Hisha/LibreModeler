@@ -125,6 +125,13 @@ typed_id! {
     "artifact"
 }
 
+typed_id! {
+    /// Identifies a single image in an observation set (LM-012;
+    /// DESIGN.md 6.3: observations identify the images and views used).
+    ImageId,
+    "image"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +165,7 @@ mod tests {
         assert_invalid(ReferenceId::new("").unwrap_err(), "reference");
         assert_invalid(ActionId::new("").unwrap_err(), "action");
         assert_invalid(ArtifactId::new("").unwrap_err(), "artifact");
+        assert_invalid(ImageId::new("").unwrap_err(), "image");
     }
 
     #[test]
