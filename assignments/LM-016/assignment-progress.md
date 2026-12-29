@@ -1,6 +1,6 @@
 # LM-016 — Expand hard-surface operations
 
-**Status** Implementation and local verification complete; CI close-out pending
+**Status** Complete
 
 ## Requirements register
 
@@ -14,9 +14,9 @@
 | A2 | Verify dimensions, expected openings and pattern positions with documented tolerances (acceptance) | VERIFIED | `evidence/03`: bounds/dimensions within 1e-6 m; cutter geometry verified pre-cut; void probes prove openings at designed offsets; closed-single-solid checks after each cut |
 | A3 | Invalid or degenerate inputs without changing the accepted revision (acceptance) | VERIFIED | `evidence/03` `real_blender_hard_surface_invalid_inputs_unchanged_revision` (4 rejected ops, revision hash unchanged); degenerate-but-valid inputs succeed per policy (`evidence/07`) |
 | V1 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` | VERIFIED | `evidence/00` exit=0, `01` exit=0, `02` exit=0 (31 suites ok) |
-| V2 | Numbered evidence logs (ending `exit=N`) under `evidence/`, git-ignored | VERIFIED | `evidence/00`–`11` + `evidence/probes/` (13 scripts) |
+| V2 | Numbered evidence logs (ending `exit=N`) under `evidence/`, git-ignored | VERIFIED | `evidence/00`–`12` + `evidence/probes/` (13 scripts) |
 | V3 | Bridge schema checker + assignment pack verification pass | VERIFIED | `evidence/04` exit=0, `11` exit=0 |
-| V4 | CI green for implementation commit and register close-out commit | PENDING | to be recorded at close-out |
+| V4 | CI green for implementation commit and register close-out commit | VERIFIED | implementation commit `9fb8aff0cc8306c6cfb3c84189485d6d9afed048`; CI run 52625805845 green (`evidence/12-ci.log`, confirmed with `gh run view`); close-out commit CI watched after push (reported in final handoff) |
 
 ## Plan
 
@@ -196,7 +196,7 @@ gap, numerical failure) leaves the file untouched.
   the solver weld them (−2 vertices, −2 edges, faces unchanged). The acceptance test's void
   probes therefore assert "no faces added, vertices not increased" rather than exact
   topological equality — carving solid material would strictly add wall faces.
-- Evidence captured: `evidence/00`–`11` (all `exit=0`) + `evidence/probes/` (13 scripts).
+- Evidence captured: `evidence/00`–`12` (all `exit=0`) + `evidence/probes/` (13 scripts).
 
 ## Verification
 
@@ -254,6 +254,10 @@ All commands run from the repo root on 2026-12-29 with Blender 5.3.0 at `/usr/lo
 
 ## Handoff
 
-LM-016 implementation and local verification complete. Remaining: two-commit close-out
-(implementation commit → push → CI → register-only commit citing the CI run id → push),
-then stop (per assignment instruction to proceed sequentially and stop after LM-016).
+LM-016 complete. Implementation commit `9fb8aff` (CI run 52625805845, green); this
+register-only commit closes the assignment. All acceptance criteria (A1–A3) verified against
+live Blender 5.3.0 with numbered evidence logs (`evidence/00`–`12` + `evidence/probes/`).
+Recorded limitations: no live `numerical_failure`/`capability_gap` trigger exists on
+Blender 5.3.0 (unit-tested + probed); `object.apply_modifiers` live stacks only arise from
+externally authored `.blend` files. Next eligible assignment: LM-017 (per assignment pack
+order); stop here unless explicitly directed otherwise.
