@@ -15,7 +15,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use libremodeler_core::CONTRACT_VERSION;
 use libremodeler_core::error::ErrorCategory;
-use libremodeler_core::id::{ArtifactId, ProjectId, RevisionId};
+use libremodeler_core::id::{
+    ArtifactId, ConstraintId, PlanId, PlanStepId, ProjectId, RevisionId, RunId,
+};
+use libremodeler_core::operations::OperationName;
+use libremodeler_core::plan::{
+    ContextBudget, ContextRecord, Plan, PlanProviderInfo, PlanSummary, PlannedStep, UserConstraint,
+};
 use libremodeler_core::records::{ArtifactRecord, ProjectManifest, Revision};
 use libremodeler_core::storage::{
     LAYOUT_DIRS, LOCK_FILE, MANIFEST_FILE, ProjectStore, StorageError, hash_file, sha256_hex,
@@ -507,4 +513,171 @@ fn hash_file_matches_sha256_hex_of_contents() {
         hash_file(&path).unwrap(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+}
+
+// ---------------------------------------------------------------------------
+// LM-013 — plan and summary persistence
+// ---------------------------------------------------------------------------
+
+fn plan_id(value: &str) -> PlanId {
+    PlanId::new(value).unwrap()
+}
+
+fn run_id(value: &str) -> RunId {
+    RunId::new(value).unwrap()
+}
+
+fn test_plan(id: &str) -> Plan {
+    let constraint =
+        UserConstraint::try_new(ConstraintId::new("c1").unwrap(), "keep walls thick").unwrap();
+    let step = PlannedStep::try_new(
+        PlanStepId::new("s1").unwrap(),
+        OperationName::new("scene.describe").unwrap(),
+        None,
+        serde_json::json!({}),
+        Vec::new(),
+        Some(revision_id("rev-000001")),
+    )
+    .unwrap();
+    let context = ContextRecord {
+        budget: ContextBudget::try_new(4096, 2, 4).unwrap(),
+        estimated_tokens: 10,
+        constraints_supplied: vec![ConstraintId::new("c1").unwrap()],
+        assumptions_supplied: Vec::new(),
+        capabilities_included: vec![OperationName::new("scene.describe").unwrap()],
+        capabilities_omitted: 0,
+        evidence_included: Vec::new(),
+        evidence_omitted: Vec::new(),
+        images_supplied: Vec::new(),
+        images_omitted: Vec::new(),
+    };
+    let provider = PlanProviderInfo {
+        provider_id: "test-provider".to_owned(),
+        display_name: "Test Provider".to_owned(),
+        protocol: "test".to_owned(),
+        model_echo: None,
+        image_input: "configured".to_owned(),
+        structured_output_requested: false,
+    };
+    Plan::new(
+        plan_id(id),
+        project_id(),
+        run_id("run-1"),
+        "Describe the scene",
+        revision_id("rev-000001"),
+        vec![constraint],
+        Vec::new(),
+        vec![step],
+        context,
+        provider,
+    )
+}
+
+#[test]
+fn plan_and_summary_round_trip() {
+    let tmp = TempDir::new("plan-roundtrip");
+    let root = tmp.path().join("project");
+    let store = ProjectStore::init(&root, project_id(), "Plan test").unwrap();
+
+    let plan = test_plan("plan-1");
+    assert!(plan.validate().is_ok());
+    store.save_plan(&plan).unwrap();
+    let summary = PlanSummary::from_plan(&plan);
+    assert!(summary.validate().is_ok());
+    store.save_plan_summary(&summary).unwrap();
+
+    // The documents live under plans/<plan_id>/.
+    assert!(
+        root.join("plans")
+            .join("plan-1")
+            .join("plan.json")
+            .is_file()
+    );
+    assert!(
+        root.join("plans")
+            .join("plan-1")
+            .join("summary.json")
+            .is_file()
+    );
+
+    // Round-trip through a reopen.
+    let reopened = ProjectStore::open(&root).unwrap();
+    assert_eq!(reopened.load_plan(&plan_id("plan-1")).unwrap(), plan);
+    assert_eq!(
+        reopened.load_plan_summary(&plan_id("plan-1")).unwrap(),
+        summary
+    );
+
+    // Plans are additive: the store layout stays valid without a plans/
+    // entry in LAYOUT_DIRS (a fresh project has no plans directory).
+    reopened.validate().unwrap();
+}
+
+#[test]
+fn foreign_plans_are_refused() {
+    let tmp = TempDir::new("plan-foreign");
+    let root = tmp.path().join("project");
+    let store = ProjectStore::init(&root, project_id(), "Foreign plan test").unwrap();
+
+    let mut plan = test_plan("plan-foreign");
+    plan.project_id = ProjectId::new("other-project").unwrap();
+    let err = store.save_plan(&plan).unwrap_err();
+    assert_eq!(err.category(), ErrorCategory::InvalidInput);
+    assert!(matches!(err, StorageError::InvalidContract { .. }));
+
+    let mut summary = PlanSummary::from_plan(&test_plan("plan-foreign"));
+    summary.project_id = ProjectId::new("other-project").unwrap();
+    let err = store.save_plan_summary(&summary).unwrap_err();
+    assert!(matches!(err, StorageError::InvalidContract { .. }));
+}
+
+#[test]
+fn plan_file_name_must_match_plan_id() {
+    let tmp = TempDir::new("plan-mismatch");
+    let root = tmp.path().join("project");
+    let store = ProjectStore::init(&root, project_id(), "Mismatch plan test").unwrap();
+
+    let plan = test_plan("plan-mismatch");
+    store.save_plan(&plan).unwrap();
+    store
+        .save_plan_summary(&PlanSummary::from_plan(&plan))
+        .unwrap();
+
+    // Rename the plan file so its stem no longer matches the plan id.
+    let dir = root.join("plans").join("plan-mismatch");
+    fs::rename(dir.join("plan.json"), dir.join("renamed.json")).unwrap();
+    let err = store.load_plan(&plan_id("plan-mismatch")).unwrap_err();
+    assert!(matches!(err, StorageError::NotFound { .. }));
+
+    // And a document whose content names a different plan is refused.
+    let other = test_plan("plan-other");
+    store.save_plan(&other).unwrap();
+    fs::copy(
+        root.join("plans").join("plan-other").join("plan.json"),
+        dir.join("plan.json"),
+    )
+    .unwrap();
+    let err = store.load_plan(&plan_id("plan-mismatch")).unwrap_err();
+    assert_eq!(err.category(), ErrorCategory::InvalidInput);
+    assert!(matches!(err, StorageError::CorruptManifest { .. }));
+}
+
+#[test]
+fn unsafe_plan_ids_are_rejected_by_storage() {
+    let tmp = TempDir::new("plan-unsafe-id");
+    let root = tmp.path().join("project");
+    let store = ProjectStore::init(&root, project_id(), "Unsafe plan id test").unwrap();
+
+    // Token rules allow '/' and '..', so storage applies stem checks.
+    let evil = plan_id("plan/../evil");
+    let mut plan = test_plan("plan-x");
+    plan.plan_id = evil.clone();
+    let err = store.save_plan(&plan).unwrap_err();
+    assert!(matches!(err, StorageError::PathEscape { .. }));
+    assert_eq!(err.category(), ErrorCategory::InvalidInput);
+
+    assert!(matches!(
+        store.load_plan(&evil),
+        Err(StorageError::PathEscape { .. })
+    ));
 }

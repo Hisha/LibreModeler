@@ -1,0 +1,69 @@
+{
+  "contract_version": 1,
+  "plan_id": "plan-000001",
+  "project_id": "demo-project",
+  "run_id": "run-000001",
+  "goal": "Model a wall-mounted bracket with two M4 clearance holes",
+  "base_revision": "rev-000001",
+  "constraints": [
+    {
+      "constraint_id": "constraint-000001",
+      "statement": "The bracket must fit the customer frame's 40 mm hole pattern"
+    }
+  ],
+  "assumptions": [
+    {
+      "assumption_id": "assumption-000001",
+      "statement": "Frame holes are M4 clearance holes unless the customer states otherwise"
+    }
+  ],
+  "steps": [
+    {
+      "step_id": "step-000001",
+      "operation": "scene.describe",
+      "arguments": {},
+      "depends_on": [],
+      "expected_revision": "rev-000001"
+    },
+    {
+      "step_id": "step-000002",
+      "operation": "mesh.create_cylinder",
+      "arguments": {
+        "radius_m": 0.0022,
+        "height_m": 0.008,
+        "segments": 32,
+        "object_id": "obj-hole-1"
+      },
+      "depends_on": ["step-000001"]
+    }
+  ],
+  "context": {
+    "budget": {
+      "max_tokens": 4096,
+      "max_images": 2,
+      "max_evidence": 4
+    },
+    "estimated_tokens": 512,
+    "constraints_supplied": ["constraint-000001"],
+    "assumptions_supplied": ["assumption-000001"],
+    "capabilities_included": ["scene.describe", "mesh.create_cylinder"],
+    "capabilities_omitted": 0,
+    "evidence_included": [
+      {
+        "kind": "report",
+        "path": "evidence/run-000001/validation-report.json",
+        "description": "Geometry validation report"
+      }
+    ],
+    "evidence_omitted": [],
+    "images_supplied": [],
+    "images_omitted": []
+  },
+  "provider": {
+    "provider_id": "mock-planner",
+    "display_name": "Mock Planner",
+    "protocol": "mock",
+    "image_input": "configured",
+    "structured_output_requested": false
+  }
+}

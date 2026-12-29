@@ -12,8 +12,9 @@
 use libremodeler_core::{
     ActionRecord, ArtifactRecord, BackendDescriptor, ContractError, ErrorCategory, EvidenceKind,
     EvidenceRef, ExportResult, InspectionReport, ObjectId, OperationDefinition, OperationName,
-    OperationRequest, OperationResult, ProjectId, ProjectManifest, Reference, RenderArtifact,
-    Revision, RunEvent, RunRecord, RunState, RunStateRecord, SceneObject, Transform, Vector3,
+    OperationRequest, OperationResult, Plan, PlanSummary, ProjectId, ProjectManifest, Reference,
+    RenderArtifact, Revision, RunEvent, RunRecord, RunState, RunStateRecord, SceneObject,
+    Transform, Vector3,
 };
 use serde_json::{Value, json};
 
@@ -284,6 +285,30 @@ fn lm005_run_fixtures_round_trip() {
             .is_empty()
     );
     assert!(value.get("current_revision").is_none());
+}
+
+#[test]
+fn lm013_plan_fixtures_round_trip() {
+    // LM-013 adds the plan and plan summary shapes; each needs a normative
+    // fixture (docs/contract-compatibility.md section 3).
+    let plan = round_trip("plan.json", |v: &Plan| v.validate());
+    assert_eq!(plan.plan_id.as_str(), "plan-000001");
+    assert_eq!(plan.base_revision.as_str(), "rev-000001");
+    assert_eq!(plan.steps.len(), 2);
+    assert!(
+        plan.steps[1].expected_revision.is_none(),
+        "a dependent step never pins a revision"
+    );
+    assert!(!plan.provider.structured_output_requested);
+
+    let summary = round_trip("plan_summary.json", |v: &PlanSummary| v.validate());
+    assert_eq!(summary.plan_id.as_str(), "plan-000001");
+    assert_eq!(summary.pending_steps.len(), 1);
+    assert_eq!(
+        summary.pending_steps[0].depends_on,
+        vec![libremodeler_core::PlanStepId::new("step-000001").unwrap()],
+        "a pending step may reference a completed step"
+    );
 }
 
 #[test]

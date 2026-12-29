@@ -50,6 +50,7 @@ pub mod error;
 pub mod evidence;
 pub mod id;
 pub mod operations;
+pub mod plan;
 pub mod provider;
 pub mod records;
 pub mod registry;
@@ -73,10 +74,17 @@ pub use contracts::{CONTRACT_VERSION, check_contract_version};
 pub use error::{ContractError, ErrorCategory};
 pub use evidence::{EvidenceKind, EvidenceRef};
 pub use id::{
-    ActionId, ArtifactId, ImageId, MAX_ID_LEN, ObjectId, ProjectId, ReferenceId, RevisionId, RunId,
+    ActionId, ArtifactId, AssumptionId, ConstraintId, ImageId, MAX_ID_LEN, ObjectId, PlanId,
+    PlanStepId, ProjectId, ReferenceId, RevisionId, RunId,
 };
 pub use operations::{
     Measurement, OperationName, OperationRequest, OperationResult, OperationStatus,
+};
+pub use plan::{
+    Assumption, ClarificationOutcome, ContextBudget, ContextRecord, MAX_ASSUMPTIONS,
+    MAX_PLAN_STEPS, MAX_PROPOSED_ASSUMPTIONS, MAX_SUMMARY_FINDINGS, PendingStep, Plan, PlanOutcome,
+    PlanProviderInfo, PlanRejection, PlanSummary, PlannedStep, PlanningError, PlanningRequest,
+    PlanningService, RejectionKind, RejectionReason, UserConstraint,
 };
 pub use provider::{
     CapabilityProbeOutcome, CapabilityState, ContentPart, FinishReason, GenerationLimits,

@@ -1,0 +1,25 @@
+{
+  "contract_version": 1,
+  "plan_id": "plan-000001",
+  "project_id": "demo-project",
+  "run_id": "run-000001",
+  "goal": "Model a wall-mounted bracket with two M4 clearance holes",
+  "current_revision": "rev-000001",
+  "constraints": ["constraint-000001"],
+  "assumptions": ["assumption-000001"],
+  "pending_steps": [
+    {
+      "step_id": "step-000002",
+      "operation": "mesh.create_cylinder",
+      "depends_on": ["step-000001"]
+    }
+  ],
+  "findings": [],
+  "evidence": [
+    {
+      "kind": "report",
+      "path": "evidence/run-000001/validation-report.json",
+      "description": "Geometry validation report"
+    }
+  ]
+}

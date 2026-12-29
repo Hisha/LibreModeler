@@ -598,8 +598,8 @@ pub fn observation_schema() -> ResponseSchema {
     .expect("observation schema is valid by construction")
 }
 
-/// The label introduced before each image part in the user message.
-fn image_label(image: &ObservationImage) -> String {
+/// The label introduced before each image part in a user message.
+pub(crate) fn image_label(image: &ObservationImage) -> String {
     let view = image
         .view
         .map(|view| {
@@ -629,7 +629,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn capability_state_label(state: CapabilityState) -> &'static str {
+pub(crate) fn capability_state_label(state: CapabilityState) -> &'static str {
     match state {
         CapabilityState::Unavailable => "unavailable",
         CapabilityState::Configured => "configured",
@@ -637,7 +637,7 @@ fn capability_state_label(state: CapabilityState) -> &'static str {
     }
 }
 
-fn finish_reason_token(reason: &FinishReason) -> String {
+pub(crate) fn finish_reason_token(reason: &FinishReason) -> String {
     match reason {
         FinishReason::Stop => "stop".to_owned(),
         FinishReason::Length => "length".to_owned(),
@@ -655,6 +655,100 @@ fn finish_reason_token(reason: &FinishReason) -> String {
 struct LoadedImage {
     spec: ObservationImage,
     payload: ProviderImage,
+}
+
+/// Why loading a declared image failed.
+///
+/// Shared by the visual observation service (LM-012) and the planning
+/// service (LM-013), which map the two classes onto their own outcome or
+/// error types.
+pub(crate) enum ImageLoadError {
+    /// The file does not exist, cannot be resolved or cannot be read.
+    Missing(String),
+    /// The file exists but is unusable: resolves outside the image
+    /// directory, is not a regular file, exceeds the hard cap, is empty,
+    /// fails the declared checksum or is rejected as a provider image.
+    Incompatible(String),
+}
+
+/// Loads one declared image from `base_dir`, verifying path containment,
+/// size, checksum and media type.
+///
+/// Trust boundary (DESIGN.md 13.1): the image must live under the
+/// caller-provided directory, even across symlinks. The metadata size
+/// check precedes the read so an oversized file is never loaded. Shared
+/// by [`VisualObservationService`] and the LM-013 planning service; the
+/// failure messages are part of the observable contract both services
+/// document.
+pub(crate) fn load_image_payload(
+    spec: &ObservationImage,
+    base_dir: &Path,
+) -> Result<ProviderImage, ImageLoadError> {
+    let candidate = base_dir.join(&spec.path);
+    let resolved = match fs::canonicalize(&candidate) {
+        Ok(path) => path,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(ImageLoadError::Missing(format!(
+                "image '{}' does not exist (path '{}' under the \
+                 image directory)",
+                spec.image_id, spec.path
+            )));
+        }
+        Err(error) => {
+            return Err(ImageLoadError::Missing(format!(
+                "image '{}' cannot be resolved (path '{}'): {error}",
+                spec.image_id, spec.path
+            )));
+        }
+    };
+    if !resolved.starts_with(base_dir) {
+        return Err(ImageLoadError::Incompatible(format!(
+            "image '{}' resolves outside the image directory",
+            spec.image_id
+        )));
+    }
+    let metadata = fs::metadata(&resolved).map_err(|error| {
+        ImageLoadError::Incompatible(format!(
+            "image '{}' cannot be inspected: {error}",
+            spec.image_id
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(ImageLoadError::Incompatible(format!(
+            "image '{}' is not a regular file",
+            spec.image_id
+        )));
+    }
+    if metadata.len() > MAX_PROVIDER_IMAGE_BYTES as u64 {
+        return Err(ImageLoadError::Incompatible(format!(
+            "image '{}' of {} bytes exceeds the hard cap of \
+             {MAX_PROVIDER_IMAGE_BYTES} bytes",
+            spec.image_id,
+            metadata.len()
+        )));
+    }
+    let bytes = fs::read(&resolved).map_err(|error| {
+        ImageLoadError::Missing(format!(
+            "image '{}' exists but cannot be read: {error}",
+            spec.image_id
+        ))
+    })?;
+    if bytes.is_empty() {
+        return Err(ImageLoadError::Incompatible(format!(
+            "image '{}' is empty",
+            spec.image_id
+        )));
+    }
+    let actual = sha256_hex(&bytes);
+    if actual != spec.sha256 {
+        return Err(ImageLoadError::Incompatible(format!(
+            "checksum mismatch for image '{}': declared {}, actual {}",
+            spec.image_id, spec.sha256, actual
+        )));
+    }
+    ProviderImage::try_new(spec.media_type.clone(), bytes).map_err(|error| {
+        ImageLoadError::Incompatible(format!("image '{}' rejected: {error}", spec.image_id))
+    })
 }
 
 /// The visual observation service (DESIGN.md 5.1, 6).
@@ -855,93 +949,14 @@ impl VisualObservationService {
         spec: &ObservationImage,
         base_dir: &Path,
     ) -> Result<LoadedImage, ObservationOutcome> {
-        let candidate = base_dir.join(&spec.path);
-        let resolved = match fs::canonicalize(&candidate) {
-            Ok(path) => path,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Err(inconclusive(
-                    InconclusiveReason::MissingImages,
-                    format!(
-                        "image '{}' does not exist (path '{}' under the \
-                         image directory)",
-                        spec.image_id, spec.path
-                    ),
-                ));
-            }
-            Err(error) => {
-                return Err(inconclusive(
-                    InconclusiveReason::MissingImages,
-                    format!(
-                        "image '{}' cannot be resolved (path '{}'): {error}",
-                        spec.image_id, spec.path
-                    ),
-                ));
-            }
-        };
-        // Trust boundary (DESIGN.md 13.1): the image must live under the
-        // caller-provided directory, even across symlinks.
-        if !resolved.starts_with(base_dir) {
-            return Err(inconclusive(
-                InconclusiveReason::IncompatibleImages,
-                format!(
-                    "image '{}' resolves outside the image directory",
-                    spec.image_id
-                ),
-            ));
-        }
-        let metadata = fs::metadata(&resolved).map_err(|error| {
-            inconclusive(
-                InconclusiveReason::IncompatibleImages,
-                format!("image '{}' cannot be inspected: {error}", spec.image_id),
-            )
-        })?;
-        if !metadata.is_file() {
-            return Err(inconclusive(
-                InconclusiveReason::IncompatibleImages,
-                format!("image '{}' is not a regular file", spec.image_id),
-            ));
-        }
-        if metadata.len() > MAX_PROVIDER_IMAGE_BYTES as u64 {
-            return Err(inconclusive(
-                InconclusiveReason::IncompatibleImages,
-                format!(
-                    "image '{}' of {} bytes exceeds the hard cap of \
-                     {MAX_PROVIDER_IMAGE_BYTES} bytes",
-                    spec.image_id,
-                    metadata.len()
-                ),
-            ));
-        }
-        let bytes = fs::read(&resolved).map_err(|error| {
-            inconclusive(
-                InconclusiveReason::MissingImages,
-                format!(
-                    "image '{}' exists but cannot be read: {error}",
-                    spec.image_id
-                ),
-            )
-        })?;
-        if bytes.is_empty() {
-            return Err(inconclusive(
-                InconclusiveReason::IncompatibleImages,
-                format!("image '{}' is empty", spec.image_id),
-            ));
-        }
-        let actual = sha256_hex(&bytes);
-        if actual != spec.sha256 {
-            return Err(inconclusive(
-                InconclusiveReason::IncompatibleImages,
-                format!(
-                    "checksum mismatch for image '{}': declared {}, actual {}",
-                    spec.image_id, spec.sha256, actual
-                ),
-            ));
-        }
-        let payload = ProviderImage::try_new(spec.media_type.clone(), bytes).map_err(|error| {
-            inconclusive(
-                InconclusiveReason::IncompatibleImages,
-                format!("image '{}' rejected: {error}", spec.image_id),
-            )
+        let payload = load_image_payload(spec, base_dir).map_err(|error| {
+            let (reason, detail) = match error {
+                ImageLoadError::Missing(detail) => (InconclusiveReason::MissingImages, detail),
+                ImageLoadError::Incompatible(detail) => {
+                    (InconclusiveReason::IncompatibleImages, detail)
+                }
+            };
+            inconclusive(reason, detail)
         })?;
         Ok(LoadedImage {
             spec: spec.clone(),

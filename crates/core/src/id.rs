@@ -132,6 +132,34 @@ typed_id! {
     "image"
 }
 
+typed_id! {
+    /// Identifies a persisted plan (LM-013; DESIGN.md 5.3, 7.3).
+    PlanId,
+    "plan"
+}
+
+typed_id! {
+    /// Identifies a single planned step inside a plan (LM-013;
+    /// DESIGN.md 7.3: plans form ordered steps with dependencies).
+    PlanStepId,
+    "plan-step"
+}
+
+typed_id! {
+    /// Identifies an authoritative user constraint (LM-013;
+    /// DESIGN.md 5.3: authoritative constraints are kept separate from
+    /// model-generated summaries and referenced by persisted summaries).
+    ConstraintId,
+    "constraint"
+}
+
+typed_id! {
+    /// Identifies an inferred assumption (LM-013; DESIGN.md 6.2:
+    /// assumptions are recorded and kept reversible, never authoritative).
+    AssumptionId,
+    "assumption"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

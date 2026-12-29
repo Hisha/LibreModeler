@@ -27,7 +27,8 @@ use sha2::{Digest, Sha256};
 
 use crate::contracts::CONTRACT_VERSION;
 use crate::error::{ContractError, ErrorCategory};
-use crate::id::{ProjectId, RunId};
+use crate::id::{PlanId, ProjectId, RunId};
+use crate::plan::{Plan, PlanSummary};
 use crate::records::{ProjectManifest, Revision, RunRecord};
 use crate::run::{RunEvent, RunStateRecord};
 
@@ -49,6 +50,15 @@ pub const RUN_EVENTS_FILE: &str = "events.jsonl";
 /// presence means cancellation was requested for that run (cross-process
 /// cancellation hook; LM-005).
 pub const RUN_CANCEL_FILE: &str = "cancel";
+/// Directory holding one subdirectory per plan (`plans/<plan_id>/`;
+/// LM-013, DESIGN.md 5.3: plans and summaries are persisted). Created
+/// lazily on the first plan save; deliberately not part of
+/// [`LAYOUT_DIRS`] so existing project layouts stay valid.
+pub const PLANS_DIR: &str = "plans";
+/// Name of the persisted plan document inside a plan directory.
+pub const PLAN_FILE: &str = "plan.json";
+/// Name of the persisted plan summary inside a plan directory.
+pub const PLAN_SUMMARY_FILE: &str = "summary.json";
 /// Layout directories created by [`ProjectStore::init`] (DESIGN.md 11.1).
 pub const LAYOUT_DIRS: [&str; 5] = ["references", REVISIONS_DIR, RUNS_DIR, "exports", "evidence"];
 
@@ -783,6 +793,135 @@ impl ProjectStore {
             return Err(StorageError::CorruptManifest { path, detail });
         }
         Ok(state)
+    }
+
+    /// Resolves the directory of plan `plan_id` inside `plans/`, applying
+    /// the file-name stem safety rules (plan ids are token-checked ids and
+    /// may contain characters like `/` or `..`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::PathEscape`] when the plan id is not safe as
+    /// a file name.
+    fn plan_dir(&self, plan_id: &PlanId) -> Result<PathBuf, StorageError> {
+        check_file_stem("plan", plan_id.as_str())?;
+        Ok(self.root.join(PLANS_DIR).join(plan_id.as_str()))
+    }
+
+    /// Saves a plan atomically to `plans/<plan_id>/plan.json`.
+    ///
+    /// The plan must belong to this project (plan validation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidContract`] for invalid or foreign
+    /// plans, [`StorageError::PathEscape`] for unsafe plan ids and
+    /// [`StorageError::Io`] on write failures.
+    pub fn save_plan(&self, plan: &Plan) -> Result<(), StorageError> {
+        plan.validate()?;
+        if plan.project_id != self.manifest.project_id {
+            return Err(StorageError::InvalidContract {
+                detail: "plan does not belong to this project".to_owned(),
+            });
+        }
+        let dir = self.plan_dir(&plan.plan_id)?;
+        let path = dir.join(PLAN_FILE);
+        let bytes = serde_json::to_vec_pretty(plan).map_err(|err| StorageError::Io {
+            path: path.clone(),
+            detail: err.to_string(),
+        })?;
+        atomic_write(&path, &bytes)
+    }
+
+    /// Reads the plan from `plans/<plan_id>/plan.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when the plan is missing,
+    /// [`StorageError::CorruptManifest`] for unreadable, future-version,
+    /// un-migratable, misnamed or foreign documents, and
+    /// [`StorageError::Io`] on read failures.
+    pub fn load_plan(&self, plan_id: &PlanId) -> Result<Plan, StorageError> {
+        let dir = self.plan_dir(plan_id)?;
+        let path = dir.join(PLAN_FILE);
+        let bytes = fs::read(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => StorageError::NotFound { path: path.clone() },
+            _ => io_error(&path, err),
+        })?;
+        let plan: Plan = parse_with_migration(&path, &bytes)?;
+        plan.validate()?;
+        if plan.plan_id != *plan_id {
+            let detail = format!(
+                "file content names plan '{}' but '{PLAN_FILE}' was requested for plan '{}'",
+                plan.plan_id, plan_id
+            );
+            return Err(StorageError::CorruptManifest { path, detail });
+        }
+        if plan.project_id != self.manifest.project_id {
+            return Err(StorageError::CorruptManifest {
+                path,
+                detail: "plan belongs to a different project".to_owned(),
+            });
+        }
+        Ok(plan)
+    }
+
+    /// Saves a plan summary atomically to `plans/<plan_id>/summary.json`.
+    ///
+    /// The summary must belong to this project (summary validation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidContract`] for invalid or foreign
+    /// summaries, [`StorageError::PathEscape`] for unsafe plan ids and
+    /// [`StorageError::Io`] on write failures.
+    pub fn save_plan_summary(&self, summary: &PlanSummary) -> Result<(), StorageError> {
+        summary.validate()?;
+        if summary.project_id != self.manifest.project_id {
+            return Err(StorageError::InvalidContract {
+                detail: "plan summary does not belong to this project".to_owned(),
+            });
+        }
+        let dir = self.plan_dir(&summary.plan_id)?;
+        let path = dir.join(PLAN_SUMMARY_FILE);
+        let bytes = serde_json::to_vec_pretty(summary).map_err(|err| StorageError::Io {
+            path: path.clone(),
+            detail: err.to_string(),
+        })?;
+        atomic_write(&path, &bytes)
+    }
+
+    /// Reads the plan summary from `plans/<plan_id>/summary.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when the summary is missing,
+    /// [`StorageError::CorruptManifest`] for unreadable, future-version,
+    /// un-migratable, misnamed or foreign documents, and
+    /// [`StorageError::Io`] on read failures.
+    pub fn load_plan_summary(&self, plan_id: &PlanId) -> Result<PlanSummary, StorageError> {
+        let dir = self.plan_dir(plan_id)?;
+        let path = dir.join(PLAN_SUMMARY_FILE);
+        let bytes = fs::read(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => StorageError::NotFound { path: path.clone() },
+            _ => io_error(&path, err),
+        })?;
+        let summary: PlanSummary = parse_with_migration(&path, &bytes)?;
+        summary.validate()?;
+        if summary.plan_id != *plan_id {
+            let detail = format!(
+                "file content names plan '{}' but '{PLAN_SUMMARY_FILE}' was requested for plan '{}'",
+                summary.plan_id, plan_id
+            );
+            return Err(StorageError::CorruptManifest { path, detail });
+        }
+        if summary.project_id != self.manifest.project_id {
+            return Err(StorageError::CorruptManifest {
+                path,
+                detail: "plan summary belongs to a different project".to_owned(),
+            });
+        }
+        Ok(summary)
     }
 
     /// Appends events to the append-only log `runs/<run_id>/events.jsonl`.
