@@ -1,18 +1,26 @@
-//! Portable project storage (LM-003; DESIGN.md 6, 11, 13).
+//! Portable project storage (LM-003, LM-015; DESIGN.md 6, 11, 13).
 //!
 //! Implements the project layout, atomic manifest/revision writes, the
 //! locking strategy, migration dispatch and path-security rules described in
 //! `docs/project-storage.md`. Storage depends only on the LM-002 contract
 //! types; it contains no engine-specific code.
 //!
+//! LM-015 adds the action journal (`runs/<run_id>/actions.json`): the durable
+//! intent/completion records the run engine writes around every side effect
+//! (DESIGN.md 11.3), persisted with the same atomic-write primitive as every
+//! other document. Recovery policy (stale locks, hash reconciliation, safe
+//! cleanup) lives in the [`crate::recovery`] module.
+//!
 //! Security notes (DESIGN.md 13.1):
 //! - All artifact paths are project-relative; absolute paths, drive letters,
 //!   backslash separators and `..` segments are rejected.
 //! - Symlink and (on Windows) junction escapes are rejected by
 //!   canonicalizing each resolved component and re-checking containment in
-//!   the project root. There is a residual time-of-check/time-of-use window
-//!   between resolution and file access, which full reconciliation handles in
-//!   LM-015.
+//!   the project root. A residual time-of-check/time-of-use window remains
+//!   between resolution and file access; LM-015 reconciliation
+//!   ([`crate::recovery::audit`]) re-validates resolved paths and detects
+//!   content drift through recorded hashes rather than closing the window at
+//!   the syscall layer.
 //! - Secrets and machine-specific paths never enter portable content: only
 //!   project-relative paths and hashes are persisted.
 
@@ -31,7 +39,7 @@ use crate::feedback::FeedbackRecord;
 use crate::id::{PlanId, ProjectId, RunId};
 use crate::plan::{Plan, PlanSummary};
 use crate::records::{ProjectManifest, Revision, RunRecord};
-use crate::run::{RunEvent, RunStateRecord};
+use crate::run::{ActionJournal, RunEvent, RunStateRecord};
 
 /// Name of the versioned project manifest inside the project root.
 pub const MANIFEST_FILE: &str = "project.json";
@@ -45,6 +53,11 @@ pub const RUNS_DIR: &str = "runs";
 pub const RUN_RECORD_FILE: &str = "run.json";
 /// Name of the persisted run state cache inside a run directory.
 pub const RUN_STATE_FILE: &str = "run_state.json";
+/// Name of the persisted action journal inside a run directory (LM-015;
+/// DESIGN.md 11.3: durable intent/completion records written around every
+/// side effect). Created lazily on the first scheduled action; a run without
+/// the file simply has no journaled actions.
+pub const RUN_ACTIONS_FILE: &str = "actions.json";
 /// Name of the append-only run event log inside a run directory.
 pub const RUN_EVENTS_FILE: &str = "events.jsonl";
 /// Name of the durable cancellation marker inside a run directory. Its
@@ -370,7 +383,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
 ///
 /// Returns [`StorageError::PathEscape`] when the identifier is not safe as a
 /// file name.
-fn check_file_stem(kind: &str, id: &str) -> Result<(), StorageError> {
+///
+/// Crate-internal: the recovery module (LM-015) resolves revision record
+/// paths with the same stem safety rules.
+pub(crate) fn check_file_stem(kind: &str, id: &str) -> Result<(), StorageError> {
     if id.contains('/') || id.contains('\\') || id == "." || id == ".." {
         return Err(StorageError::PathEscape {
             path: id.to_owned(),
@@ -412,7 +428,10 @@ fn migrate_version(found: u32) -> Result<(), StorageError> {
 
 /// Parses `bytes` as `T`, dispatching on the document's `contract_version`
 /// before full deserialization so version problems get structured errors.
-fn parse_with_migration<T>(path: &Path, bytes: &[u8]) -> Result<T, StorageError>
+///
+/// Crate-internal: the recovery module (LM-015) parses documents with
+/// per-document tolerance, outside the strict loaders in this module.
+pub(crate) fn parse_with_migration<T>(path: &Path, bytes: &[u8]) -> Result<T, StorageError>
 where
     T: serde::de::DeserializeOwned,
 {
@@ -442,8 +461,9 @@ where
 /// An exclusive advisory lock on a project (see `docs/project-storage.md`).
 ///
 /// The lock is released when the guard is dropped (the lock file is removed).
-/// Locks held by crashed processes are **not** automatically broken; that is
-/// LM-015 crash-reconciliation scope.
+/// Locks held by crashed processes are **not** automatically broken; LM-015
+/// removes them only via the explicit, user-confirmed
+/// [`crate::recovery::recover_stale_lock`].
 #[derive(Debug)]
 pub struct ProjectLock {
     path: PathBuf,
@@ -559,7 +579,8 @@ impl ProjectStore {
     /// create-new semantics; the holder records its process id and start time
     /// for diagnostics. A conflicting writer receives
     /// [`StorageError::LockHeld`] with the holder information. Stale locks
-    /// from crashed processes are not broken automatically (LM-015 scope).
+    /// from crashed processes are not broken automatically; remove them with
+    /// [`crate::recovery::recover_stale_lock`] after confirming the holder.
     ///
     /// # Errors
     ///
@@ -802,6 +823,58 @@ impl ProjectStore {
             return Err(StorageError::CorruptManifest { path, detail });
         }
         Ok(state)
+    }
+
+    /// Saves the action journal atomically to `runs/<run_id>/actions.json`
+    /// (LM-015; DESIGN.md 11.3: "Persist checkpoints before and after side
+    /// effects").
+    ///
+    /// The journal must belong to the same run as its entries; the whole
+    /// journal is replaced atomically, so a crash leaves either the previous
+    /// journal or the new one on disk, never a mixture.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidContract`] for an invalid journal or a
+    /// run-id mismatch, [`StorageError::PathEscape`] for unsafe run ids and
+    /// [`StorageError::Io`] on write failures.
+    pub fn save_action_journal(&self, journal: &ActionJournal) -> Result<(), StorageError> {
+        journal.validate()?;
+        let dir = self.run_dir(&journal.run_id)?;
+        let path = dir.join(RUN_ACTIONS_FILE);
+        let bytes = serde_json::to_vec_pretty(journal).map_err(|err| StorageError::Io {
+            path: path.clone(),
+            detail: err.to_string(),
+        })?;
+        atomic_write(&path, &bytes)
+    }
+
+    /// Reads the action journal from `runs/<run_id>/actions.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when the journal is missing (a run
+    /// may not have scheduled any action yet),
+    /// [`StorageError::CorruptManifest`] for unreadable, future-version,
+    /// un-migratable or foreign documents, and [`StorageError::Io`] on read
+    /// failures.
+    pub fn load_action_journal(&self, run_id: &RunId) -> Result<ActionJournal, StorageError> {
+        let dir = self.run_dir(run_id)?;
+        let path = dir.join(RUN_ACTIONS_FILE);
+        let bytes = fs::read(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => StorageError::NotFound { path: path.clone() },
+            _ => io_error(&path, err),
+        })?;
+        let journal: ActionJournal = parse_with_migration(&path, &bytes)?;
+        journal.validate()?;
+        if journal.run_id != *run_id {
+            let detail = format!(
+                "file content names run '{}' but '{RUN_ACTIONS_FILE}' was requested for run '{}'",
+                journal.run_id, run_id
+            );
+            return Err(StorageError::CorruptManifest { path, detail });
+        }
+        Ok(journal)
     }
 
     /// Resolves the directory of plan `plan_id` inside `plans/`, applying

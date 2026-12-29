@@ -32,6 +32,13 @@
 //! under iteration, runtime and inference budgets, numerical-only
 //! promotion, correction proposals and honest waiting/incomplete/
 //! cancelled outcomes.
+//!
+//! LM-015 adds crash recovery and revision reconciliation in the
+//! [`recovery`] module (DESIGN.md 7.3, 11, 13): the durable action journal
+//! ([`run::ActionJournal`]), resume reconciliation with user decisions for
+//! uncertain outcomes, hash-based external-edit detection with explicit
+//! import, stale-lock recovery and safe temp-file cleanup. Nothing here
+//! silently repairs or deletes user assets.
 
 /// Human-readable application name.
 pub const APP_NAME: &str = "LibreModeler";
@@ -60,6 +67,7 @@ pub mod operations;
 pub mod plan;
 pub mod provider;
 pub mod records;
+pub mod recovery;
 pub mod registry;
 pub mod run;
 pub mod storage;

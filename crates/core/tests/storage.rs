@@ -334,7 +334,8 @@ fn conflicting_writers_are_rejected_by_the_lock() {
     assert!(!root.join(LOCK_FILE).exists());
     drop(store.lock().unwrap());
 
-    // Stale locks from crashed processes are NOT auto-broken (LM-015 scope).
+    // Stale locks from crashed processes are NOT auto-broken (LM-015:
+    // removed only via the explicit recovery::recover_stale_lock).
     fs::write(root.join(LOCK_FILE), b"pid=424242 started=0s").unwrap();
     let err = store.lock().unwrap_err();
     assert!(matches!(err, StorageError::LockHeld { .. }));
@@ -467,7 +468,8 @@ fn revisions_retain_parent_ids_and_hashes_across_reopen() {
     reopened.validate().unwrap();
 
     // An external edit changes the hash: validation reports HashMismatch
-    // (explicit import/reconciliation is LM-015 scope).
+    // (LM-015: recovery::audit detects it; recovery::import_artifact
+    // imports it explicitly).
     fs::write(root.join(artifact_rel), b"tampered contents").unwrap();
     let err = reopened.validate().unwrap_err();
     assert_eq!(err.category(), ErrorCategory::InvalidInput);

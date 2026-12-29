@@ -128,8 +128,9 @@ not part of the fixed project layout, so existing layouts stay valid.
 The LM-010 workflow remains the one-shot staged path; this module adds no
 CLI command and composes no concrete backend behind `StagedExecutor`.
 Connecting the loop to a backend (and to LM-013 plans as its action
-source) is a later integration step; LM-015 builds on it for advanced
-autonomous recovery.
+source) is a later integration step; LM-015 provides engine-level crash
+recovery and resume reconciliation, which the connected loop composes with
+(see `docs/run-state-machine.md` §8).
 
 ## 8. Verification
 

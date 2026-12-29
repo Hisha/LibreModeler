@@ -49,4 +49,5 @@ license and platform review.
 - Builds remain reproducible from a clean checkout; CI configuration is
   unchanged.
 - Hash verification is part of `ProjectStore::validate`; mismatch handling
-  (explicit import/reconciliation prompts) is LM-015 scope.
+  (explicit import/reconciliation) is delivered by LM-015's recovery audit
+  and `recovery::import_artifact`.

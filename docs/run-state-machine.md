@@ -1,15 +1,19 @@
 # Run state machine
 
-**Implements:** LM-005 (DESIGN.md sections 3.5, 11.3, 13).
-**Code:** `crates/core/src/run.rs` (`RunState`, `RunEngine`),
-`crates/core/src/storage.rs` (persistence under `runs/<run_id>/`).
+**Implements:** LM-005 (DESIGN.md sections 3.5, 11.3, 13); LM-015 crash
+recovery and resume reconciliation (DESIGN.md 7.3, 11, 13).
+**Code:** `crates/core/src/run.rs` (`RunState`, `RunEngine`, `ActionJournal`),
+`crates/core/src/storage.rs` (persistence under `runs/<run_id>/`),
+`crates/core/src/recovery.rs` (recovery audit and reconciliation).
 **CLI surface:** `docs/cli.md`.
 
 A run records its task, constraints, current step, plan, budget usage and
 event stream (DESIGN.md 11.3). This document is normative for the LM-005 run
 lifecycle: the states, the legal transitions, persistence and the budget and
-cancellation semantics. Crash recovery from persisted state is LM-015 scope;
-LM-005 persists everything needed for it but does not resume runs.
+cancellation semantics. LM-015 adds crash recovery and resume reconciliation
+(section 8): runs resume from the persisted action journal, and operations
+whose outcome is uncertain require an explicit user decision before the run
+continues.
 
 ## 1. States
 
@@ -72,6 +76,7 @@ runs/<run_id>/
   run.json          run record (task, base revision, budget)
   run_state.json    current state, counters, current revision, last_event_seq
   events.jsonl      append-only event stream, one JSON object per line
+  actions.json      action journal: intent and completion records (LM-015)
   cancel            durable cancellation marker (created by run cancel)
 ```
 
@@ -85,10 +90,16 @@ Invariants enforced by `ProjectStore::validate`:
   state file is written only after its events are durable.
 - Run records and state records belong to the project (foreign records are
   rejected).
+- `actions.json` (LM-015) is validated when loaded: contract version, unique
+  action ids and the run id must match the owning run. A corrupt journal
+  fails the run load closed; the recovery audit reports it as a
+  `CorruptDocument` finding without touching the file
+  (`docs/project-storage.md` §8.3).
 
-Planned actions are in-memory engine state in LM-005 (persisted plan
-snapshots are a later milestone); the event stream is the durable audit
-record of everything that happened.
+Planned actions are journaled (LM-015): `actions.json` carries the intent
+record and lifecycle status of every action ever scheduled in the run
+(section 8). The event stream remains the durable audit record of everything
+that happened.
 
 ## 4. Events
 
@@ -98,7 +109,10 @@ before the state file is updated (section 3). Event shapes are documented in
 persisted streams stay deterministic; a real clock stamp is a later concern.
 
 Event kinds: `state_changed`, `action_started`, `action_finished`,
-`finding`, `budget_used`, `user_decision_requested`.
+`finding`, `budget_used`, `user_decision_requested`. LM-015 uses
+`user_decision_requested` to record the refusal of a run with uncertain
+interrupted actions (section 8), and `finding` to record each retry/skip
+decision.
 
 ## 5. Budgets
 
@@ -120,7 +134,7 @@ durable `cancel` marker and signal the engine's cancellation token, which is
 handed to adapters. Check points occur before each action: a cancelled run
 stops as `cancelled` with the in-flight action recorded as `cancelled` (no
 `action_finished/succeeded`). The marker survives process death, so a
-restart can observe it (resumption itself is LM-015).
+resumed run observes it at its next check point (section 8).
 
 **Expected revisions.** Each planned action may carry an `expected_revision`
 (DESIGN.md 11.2 concurrency). Before dispatch, the engine compares it with
@@ -129,12 +143,67 @@ the run's current revision; a stale expectation rejects the action
 operating on an edited scene. Successful operations chain the backend's
 returned revision into the run state, so later actions can chain onto it.
 
-## 7. Scope boundaries (LM-005)
+## 7. Scope boundaries
 
 - No model calls: execution goes through backend adapters only; at M0 the
   mock adapter is the only compiled-in backend.
-- No crash recovery: state is persisted completely, but resuming a run from
-  `run_state.json` after a crash is LM-015.
 - No run-start CLI command: runs are created and driven through the engine
   API; the CLI reports status and cancels (section surface in
   `docs/cli.md`).
+- Recovery never repeats side effects silently: uncertain operations require
+  an explicit user decision (section 8; LM-015).
+
+## 8. Crash recovery and resume reconciliation (LM-015)
+
+DESIGN.md 11.3: "After interruption, inspect persisted artifacts and
+operation IDs before retrying. Operations that cannot be safely repeated
+must require reconciliation or restoration." The storage-level mechanics
+(the action journal wire format, the crash-window table, the recovery audit)
+are normative in `docs/project-storage.md` §8; this section documents the
+engine behaviour.
+
+**Journal checkpoints.** `schedule` persists the action intent (`queued`)
+before the action can execute. Around each dispatch, `run_pending` writes:
+durable `action_started` event → journal `running` marker → dispatch →
+durable `action_finished` event → journal terminal write. Every journal
+write is atomic and clone-commit: a failed write changes nothing in memory
+or on disk.
+
+**Resume reconciliation.** `RunEngine::load` rebuilds the pending queue from
+the journal:
+
+- `queued` entries are pending again — the intent survived and the operation
+  never dispatched, so executing them exactly once repeats nothing;
+- terminal entries are skipped — never repeated;
+- `running` entries are reconciled against the append-only event log (the
+  fsync-durable authority): a surviving `action_finished` event confirms the
+  operation reached a terminal status before the interruption (no repeat, no
+  user decision); without one, the outcome is uncertain and the action is
+  interrupted.
+
+**Uncertain outcomes require a user decision.** A run with interrupted
+actions refuses to resume: `run_pending` records a durable
+`user_decision_requested` event and returns a structured error; the run keeps
+its current state (the transition table has no edge fabricating a waiting
+state here). Each interrupted action is resolved with
+`resolve_interrupted`:
+
+- `Retry` — the user, after inspecting the evidence, authorizes repeating the
+  side effect; the action re-enters the pending queue at the front (it was
+  the in-flight action) and executes exactly once more.
+- `Skip` — the user accepts the uncertainty; the entry is recorded as
+  `cancelled` with a note and the action is never repeated.
+
+The decision event is persisted before the journal update, so a crash between
+the two leaves the action interrupted again: the decision is re-recorded and
+never silently lost. Resolving an action that is not interrupted is rejected
+(`invalid_field` on the action id).
+
+**Diagnostics.** `recovery::audit` reports interrupted actions (journal
+entries stuck at `running` without a completion event), stale locks,
+orphaned atomic-write residue, externally edited or missing artifacts,
+unrecorded revision files and corrupt documents as recoverable findings —
+read-only, per-document tolerant, nothing repaired or deleted. External
+edits are imported explicitly (`recovery::import_artifact`); the edited file
+is never overwritten. The LM-010 workflow's `runs/<run_id>/work/` staging
+area is deliberately not flagged.

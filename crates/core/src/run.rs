@@ -24,13 +24,22 @@
 //!   (`runs/<run_id>/run_state.json`).
 //! - [`PlannedAction`]: the DESIGN.md 3.5 action tuple (action id, operation,
 //!   operation version, validated arguments, expected input revision).
-//!   Pending actions are in-memory in LM-005; persistence of pending actions
-//!   arrives with crash recovery.
+//! - [`ActionJournal`] / [`JournalEntry`]: the durable intent/completion
+//!   records written around every side effect (LM-015; DESIGN.md 11.3:
+//!   "Persist checkpoints before and after side effects. Distinguish an
+//!   action that was requested from one confirmed complete.").
+//! - [`InterruptedResolution`]: the user decision (retry or skip) that
+//!   resolves an action whose outcome is uncertain after an interruption.
 //! - [`RunEngine`]: the deterministic executor. It enforces the transition
-//!   table, persists events and state, checks cancellation (token hook and
+//!   table, persists events and state, journals action intent and completion
+//!   around each operation, checks cancellation (token hook and
 //!   durable marker), budgets and expected revisions before executing each
 //!   action through [`execute_operation`], and drives a run from `prepared`
 //!   to a terminal state (`completed`, `incomplete`, `failed`, `cancelled`).
+//!   A run survives process death: [`RunEngine::load`] rebuilds the pending
+//!   queue from the journal, confirms completed actions against the durable
+//!   event log, and refuses to resume until every uncertain action carries a
+//!   user decision (LM-015 crash reconciliation).
 //!
 //! No model calls are made (LM-005 scope boundary): the workflow supports
 //! "deterministic execution without an AI planner for testing and explicitly
@@ -462,10 +471,10 @@ impl RunStateRecord {
 /// action ID, expected input revision, operation version, and validated
 /// arguments").
 ///
-/// The run ID lives on the owning [`RunEngine`]. Pending actions are
-/// in-memory in LM-005 (no crash recovery yet), so this shape has no
-/// standalone contract fixture; it serializes like the other in-memory
-/// contract inputs (embedded precedent: `InputSchema`).
+/// The run ID lives on the owning [`RunEngine`]. Pending actions are journaled
+/// durably by the engine (LM-015); this shape itself has no standalone
+/// contract fixture, so it serializes like the other in-memory contract
+/// inputs (embedded precedent: `InputSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedAction {
     /// Identifier of this action; unique within the run.
@@ -526,6 +535,118 @@ impl PlannedAction {
     }
 }
 
+/// One journaled action of a run (LM-015; DESIGN.md 11.3: "Distinguish an
+/// action that was requested from one confirmed complete").
+///
+/// The embedded [`PlannedAction`] is the intent record (written before the
+/// side effect); [`JournalEntry::status`] tracks the lifecycle:
+///
+/// - `queued`: intent persisted, operation not dispatched yet — safe to
+///   execute exactly once on resume;
+/// - `running`: dispatched; the operation may or may not have run. Without a
+///   matching `action_finished` event in the durable log the outcome is
+///   uncertain and requires a user decision ([`InterruptedResolution`]);
+/// - terminal (`succeeded`, `failed`, `cancelled`): completion confirmed and
+///   persisted — never repeated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    /// The planned action this entry journals.
+    pub action: PlannedAction,
+    /// Lifecycle status of the action.
+    pub status: OperationStatus,
+    /// Optional note recorded with a user decision (retry/skip), a failure or
+    /// a cancellation; must be kept when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// The durable action journal of a run (`runs/<run_id>/actions.json`;
+/// LM-015, DESIGN.md 11.3: "Persist checkpoints before and after side
+/// effects").
+///
+/// The engine rewrites the whole journal atomically at every lifecycle point,
+/// so a crash leaves either the previous journal or the new one on disk. On
+/// resume, [`RunEngine::load`] rebuilds the pending queue from the journal and
+/// reconciles `running` entries against the append-only event log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionJournal {
+    /// Contract version; must equal [`CONTRACT_VERSION`].
+    pub contract_version: u32,
+    /// Run this journal belongs to (owner).
+    pub run_id: RunId,
+    /// Journaled actions in scheduling order; action ids are unique.
+    pub entries: Vec<JournalEntry>,
+}
+
+impl ActionJournal {
+    /// Creates an empty journal with the current contract version.
+    #[must_use]
+    pub fn new(run_id: RunId) -> Self {
+        Self {
+            contract_version: CONTRACT_VERSION,
+            run_id,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Re-validates the journal: contract version, unique action ids and each
+    /// entry's action.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::UnsupportedVersion`] for stale versions,
+    /// [`ContractError::InvalidField`] for duplicate action ids or an invalid
+    /// embedded action (non-object arguments).
+    pub fn validate(&self) -> Result<(), ContractError> {
+        check_contract_version("action journal", self.contract_version)?;
+        let mut seen: Vec<&ActionId> = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            entry.action.validate()?;
+            if seen.contains(&&entry.action.action_id) {
+                return Err(ContractError::invalid_field(
+                    "entries",
+                    format!("duplicate action id '{}'", entry.action.action_id),
+                ));
+            }
+            seen.push(&entry.action.action_id);
+        }
+        Ok(())
+    }
+
+    /// Returns the entry for `action_id`, if present.
+    #[must_use]
+    pub fn entry(&self, action_id: &ActionId) -> Option<&JournalEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.action.action_id == *action_id)
+    }
+
+    /// Mutably borrows the entry for `action_id`, if present.
+    fn entry_mut(&mut self, action_id: &ActionId) -> Option<&mut JournalEntry> {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.action.action_id == *action_id)
+    }
+}
+
+/// The user decision resolving an interrupted action (LM-015; DESIGN.md
+/// 11.3: "Operations that cannot be safely repeated must require
+/// reconciliation or restoration").
+///
+/// An action is interrupted when its journal entry is `running` but no
+/// `action_finished` event survived the interruption: the side effect may or
+/// may not have happened, so repeating it is never automatic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptedResolution {
+    /// The user authorized repeating the action after inspecting the evidence:
+    /// it re-enters the pending queue (at the front — it was the in-flight
+    /// action) and executes exactly once more.
+    Retry,
+    /// The user accepted the uncertainty: the entry is recorded as `cancelled`
+    /// with a note and the action is never repeated.
+    Skip,
+}
+
 /// The outcome of a [`RunEngine::run_pending`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunOutcome {
@@ -572,21 +693,24 @@ fn category_label(category: ErrorCategory) -> &'static str {
 /// Execution goes through [`execute_operation`], so registry validation and
 /// backend capability checks apply before any adapter runs.
 ///
-/// # Scope (LM-005)
+/// # Scope
 ///
 /// - No model calls: [`RunEngine::run_pending`] executes the scheduled
 ///   actions deterministically; there is no AI planner. A run never enters
 ///   [`RunState::Waiting`] on its own.
-/// - Pending actions are in-memory: a run can be loaded and continued
-///   within one process, but scheduled actions do not survive a restart
-///   (full crash recovery is a later assignment).
+/// - Crash recovery (LM-015): scheduled actions are journaled
+///   ([`ActionJournal`]) and survive a restart. Resuming reconciles each
+///   action against the durable event log; uncertain actions require a user
+///   decision before the run continues.
 /// - The runtime budget is measured from engine creation or load.
 pub struct RunEngine<'a> {
     store: &'a ProjectStore,
     record: RunRecord,
     state: RunStateRecord,
+    journal: ActionJournal,
     pending: VecDeque<PlannedAction>,
     scheduled_ids: Vec<ActionId>,
+    interrupted: Vec<ActionId>,
     cancellation: CancellationToken,
     started: Instant,
 }
@@ -618,16 +742,35 @@ impl<'a> RunEngine<'a> {
         store
             .save_run_state(&record, &state)
             .map_err(map_storage_error)?;
-        Ok(Self::from_parts(store, record, state))
+        let journal = ActionJournal::new(record.run_id.clone());
+        Ok(Self::from_parts(store, record, state, journal))
     }
 
-    /// Loads an existing run's record and persisted state.
+    /// Loads an existing run's record, persisted state and action journal.
+    ///
+    /// Resume reconciliation (LM-015; DESIGN.md 11.3: "After interruption,
+    /// inspect persisted artifacts and operation IDs before retrying"):
+    ///
+    /// - `queued` journal entries rebuild the pending queue (the intent
+    ///   survived; the operation never dispatched, so executing it once on
+    ///   resume repeats nothing);
+    /// - terminal entries are skipped (confirmed complete — never repeated);
+    /// - `running` entries are reconciled against the durable event log: a
+    ///   surviving `action_finished` event confirms the operation ran to a
+    ///   terminal status before the interruption (no repeat, no user
+    ///   decision); without one the outcome is uncertain and the action is
+    ///   listed by [`RunEngine::interrupted_actions`] until resolved with
+    ///   [`RunEngine::resolve_interrupted`].
+    ///
+    /// A missing journal reads as empty (a run may not have scheduled any
+    /// action yet); a corrupt journal is a structured error, never guessed
+    /// past.
     ///
     /// # Errors
     ///
     /// Propagates storage and validation errors (mapped through
     /// [`map_storage_error`]), including a run id whose record and state
-    /// disagree.
+    /// disagree and a corrupt action journal.
     pub fn load(store: &'a ProjectStore, run_id: &RunId) -> Result<Self, ContractError> {
         let record = store.load_run_record(run_id).map_err(map_storage_error)?;
         let state = store.load_run_state(run_id).map_err(map_storage_error)?;
@@ -637,16 +780,83 @@ impl<'a> RunEngine<'a> {
                 "run state and run record disagree",
             ));
         }
-        Ok(Self::from_parts(store, record, state))
+        let mut journal = match store.load_action_journal(run_id) {
+            Ok(journal) => journal,
+            Err(StorageError::NotFound { .. }) => ActionJournal::new(record.run_id.clone()),
+            Err(err) => return Err(map_storage_error(err)),
+        };
+        let events = store
+            .run_events(&record.run_id)
+            .map_err(map_storage_error)?;
+
+        let mut pending = VecDeque::new();
+        let mut scheduled_ids = Vec::new();
+        let mut interrupted = Vec::new();
+        for index in 0..journal.entries.len() {
+            let action_id = journal.entries[index].action.action_id.clone();
+            scheduled_ids.push(action_id.clone());
+            match journal.entries[index].status {
+                OperationStatus::Queued => {
+                    let action = journal.entries[index].action.clone();
+                    pending.push_back(action);
+                }
+                OperationStatus::Running => {
+                    // A `running` entry is confirmed complete only when its
+                    // durable `action_finished` event survived the
+                    // interruption (the event log is fsync-durable before the
+                    // journal status update, so the event is the authority).
+                    let confirmed = events.iter().find_map(|event| match &event.kind {
+                        RunEventKind::ActionFinished {
+                            action_id: event_id,
+                            status,
+                            ..
+                        } if event_id == &action_id => Some(*status),
+                        _ => None,
+                    });
+                    match confirmed {
+                        Some(status) => {
+                            // The operation reached a terminal status before
+                            // the interruption: never repeat it, and keep the
+                            // in-memory journal consistent with the log.
+                            journal.entries[index].status = status;
+                        }
+                        None => interrupted.push(action_id),
+                    }
+                }
+                OperationStatus::Succeeded
+                | OperationStatus::Failed
+                | OperationStatus::Cancelled => {}
+            }
+        }
+
+        Ok(Self {
+            store,
+            record,
+            state,
+            journal,
+            pending,
+            scheduled_ids,
+            interrupted,
+            cancellation: CancellationToken::new(),
+            started: Instant::now(),
+        })
     }
 
-    fn from_parts(store: &'a ProjectStore, record: RunRecord, state: RunStateRecord) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        store: &'a ProjectStore,
+        record: RunRecord,
+        state: RunStateRecord,
+        journal: ActionJournal,
+    ) -> Self {
         Self {
             store,
             record,
             state,
+            journal,
             pending: VecDeque::new(),
             scheduled_ids: Vec::new(),
+            interrupted: Vec::new(),
             cancellation: CancellationToken::new(),
             started: Instant::now(),
         }
@@ -692,11 +902,17 @@ impl<'a> RunEngine<'a> {
 
     /// Schedules an action for [`RunEngine::run_pending`].
     ///
+    /// The intent record is journaled durably (LM-015; DESIGN.md 11.3)
+    /// before the action can be executed: a crash after this call leaves
+    /// the action `queued` in the journal, and a resumed run executes it
+    /// exactly once. The in-memory state only commits when the journal
+    /// write succeeded, so a failed write changes nothing.
+    ///
     /// # Errors
     ///
     /// Returns [`ContractError::InvalidField`] tagged `action_id` when the
-    /// action id was already scheduled in this run, or the action's own
-    /// validation error (non-object arguments).
+    /// action id was already scheduled in this run, the action's own
+    /// validation error (non-object arguments), or mapped storage errors.
     pub fn schedule(&mut self, action: PlannedAction) -> Result<(), ContractError> {
         action.validate()?;
         if self.scheduled_ids.contains(&action.action_id) {
@@ -705,8 +921,119 @@ impl<'a> RunEngine<'a> {
                 format!("action '{}' is already scheduled", action.action_id),
             ));
         }
+        let mut journal = self.journal.clone();
+        journal.entries.push(JournalEntry {
+            action: action.clone(),
+            status: OperationStatus::Queued,
+            note: None,
+        });
+        self.store
+            .save_action_journal(&journal)
+            .map_err(map_storage_error)?;
+        self.journal = journal;
         self.scheduled_ids.push(action.action_id.clone());
         self.pending.push_back(action);
+        Ok(())
+    }
+
+    /// Returns the durable action journal (LM-015): intent and completion
+    /// records for every action ever scheduled in this run.
+    #[must_use]
+    pub fn journal(&self) -> &ActionJournal {
+        &self.journal
+    }
+
+    /// Returns the actions whose outcome is uncertain after an interruption
+    /// (LM-015): journal entries stuck at `running` without a durable
+    /// `action_finished` event. Each one requires a
+    /// [`RunEngine::resolve_interrupted`] decision before [`RunEngine::run_pending`]
+    /// will resume the run.
+    #[must_use]
+    pub fn interrupted_actions(&self) -> &[ActionId] {
+        &self.interrupted
+    }
+
+    /// Records the user decision for an interrupted action (LM-015;
+    /// DESIGN.md 11.3: "Operations that cannot be safely repeated must
+    /// require reconciliation or restoration").
+    ///
+    /// The decision event is persisted first, then the journal entry is
+    /// updated; a crash between the two leaves the action interrupted again,
+    /// so the decision must be re-recorded — it is never silently lost.
+    ///
+    /// - [`InterruptedResolution::Retry`] re-queues the action at the front
+    ///   of the pending queue (it was the in-flight action) and is an
+    ///   explicit user authorization to repeat the side effect.
+    /// - [`InterruptedResolution::Skip`] records the entry as `cancelled`
+    ///   with a note; the action is never repeated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContractError::InvalidField`] tagged `action_id` when the
+    /// action is not currently interrupted, or mapped storage errors.
+    pub fn resolve_interrupted(
+        &mut self,
+        action_id: &ActionId,
+        resolution: InterruptedResolution,
+    ) -> Result<(), ContractError> {
+        if !self.interrupted.contains(action_id) {
+            return Err(ContractError::invalid_field(
+                "action_id",
+                format!("action '{action_id}' is not interrupted"),
+            ));
+        }
+        let (status, note, message) = match resolution {
+            InterruptedResolution::Retry => (
+                OperationStatus::Queued,
+                "user authorized retry after interruption".to_owned(),
+                format!("interrupted action '{action_id}' resolved: retry"),
+            ),
+            InterruptedResolution::Skip => (
+                OperationStatus::Cancelled,
+                "user accepted the uncertain outcome; action not repeated".to_owned(),
+                format!("interrupted action '{action_id}' resolved: skip"),
+            ),
+        };
+        self.record_event(RunEventKind::Finding {
+            action_id: Some(action_id.clone()),
+            message,
+        })?;
+        self.journal_set_status(action_id, status, Some(&note))?;
+        if resolution == InterruptedResolution::Retry
+            && let Some(entry) = self.journal.entry(action_id)
+        {
+            // Re-enqueue at the front: this was the in-flight action.
+            self.pending.push_front(entry.action.clone());
+        }
+        self.interrupted.retain(|id| id != action_id);
+        Ok(())
+    }
+
+    /// Sets a journal entry's status (committing the change only when the
+    /// atomic journal write succeeded) and persists the journal. A note set
+    /// here is kept across later status updates (it records how the entry
+    /// reached its current status, e.g. a user decision).
+    fn journal_set_status(
+        &mut self,
+        action_id: &ActionId,
+        status: OperationStatus,
+        note: Option<&str>,
+    ) -> Result<(), ContractError> {
+        let mut journal = self.journal.clone();
+        let Some(entry) = journal.entry_mut(action_id) else {
+            return Err(ContractError::invalid_field(
+                "action_id",
+                format!("action '{action_id}' is not journaled"),
+            ));
+        };
+        entry.status = status;
+        if let Some(note) = note {
+            entry.note = Some(note.to_owned());
+        }
+        self.store
+            .save_action_journal(&journal)
+            .map_err(map_storage_error)?;
+        self.journal = journal;
         Ok(())
     }
 
@@ -857,6 +1184,33 @@ impl<'a> RunEngine<'a> {
             return Ok(self.outcome());
         }
 
+        // LM-015 resume reconciliation: a journal entry stuck at `running`
+        // without a durable `action_finished` event has an uncertain outcome
+        // (DESIGN.md 11.3: "Operations that cannot be safely repeated must
+        // require reconciliation or restoration"). The run refuses to resume
+        // until the user resolves every such action with
+        // [`RunEngine::resolve_interrupted`]. The request is recorded as a
+        // durable event; the run keeps its current state — the LM-005
+        // transition table has no edge into `waiting` from here, and
+        // fabricating one would misrepresent the run.
+        if !self.interrupted.is_empty() {
+            let ids: Vec<String> = self.interrupted.iter().map(ActionId::to_string).collect();
+            self.record_event(RunEventKind::UserDecisionRequested {
+                prompt: format!(
+                    "action(s) {} were interrupted with an uncertain outcome; \
+                     resolve each with a retry or skip decision before resuming",
+                    ids.join(", ")
+                ),
+            })?;
+            return Err(ContractError::invalid_field(
+                "state",
+                format!(
+                    "run has {} interrupted action(s) requiring a user decision: {}",
+                    self.interrupted.len(),
+                    ids.join(", ")
+                ),
+            ));
+        }
         // Normalize the entry state for execution. A fresh run passes
         // through planning into execution; the event stream records both
         // edges (DESIGN.md 3.5).
@@ -907,12 +1261,21 @@ impl<'a> RunEngine<'a> {
                     ),
                 );
                 self.record_action_started(&action)?;
+                // LM-015: journal the dispatch checkpoint. The `running`
+                // marker is written after the durable `action_started` event
+                // and before any dispatch, so a crash leaves either a
+                // `queued` entry (never dispatched — resume executes it
+                // exactly once) or a `running` entry (possibly dispatched —
+                // resume reconciles it against the event log).
+                self.journal_set_status(&action.action_id, OperationStatus::Running, None)?;
                 self.record_action_finished(&action, OperationStatus::Failed, Some(&err))?;
+                self.journal_set_status(&action.action_id, OperationStatus::Failed, None)?;
                 self.transition(RunState::Failed)?;
                 return Err(err);
             }
 
             self.record_action_started(&action)?;
+            self.journal_set_status(&action.action_id, OperationStatus::Running, None)?;
             let request =
                 OperationRequest::try_new(action.operation.clone(), action.arguments.clone())?;
             let mut context = ExecutionContext::new(action.expected_revision.clone());
@@ -921,8 +1284,17 @@ impl<'a> RunEngine<'a> {
             match result {
                 Ok(result) => {
                     self.record_action_finished(&action, result.status, result.error.as_ref())?;
+                    // LM-015: the completion record follows the durable
+                    // `action_finished` event; a crash in between leaves the
+                    // journal at `running` with the event as the confirmation
+                    // source, so resume never repeats the operation.
                     match result.status {
                         OperationStatus::Failed => {
+                            self.journal_set_status(
+                                &action.action_id,
+                                OperationStatus::Failed,
+                                None,
+                            )?;
                             let err = result.error.clone().unwrap_or_else(|| {
                                 ContractError::backend_failure(
                                     adapter.descriptor().backend_id.clone(),
@@ -933,12 +1305,18 @@ impl<'a> RunEngine<'a> {
                             return Err(err);
                         }
                         OperationStatus::Cancelled => {
+                            self.journal_set_status(
+                                &action.action_id,
+                                OperationStatus::Cancelled,
+                                None,
+                            )?;
                             self.transition(RunState::Cancelled)?;
                             return Ok(self.outcome());
                         }
                         OperationStatus::Succeeded
                         | OperationStatus::Queued
                         | OperationStatus::Running => {
+                            self.journal_set_status(&action.action_id, result.status, None)?;
                             if let Some(revision) = result.revision {
                                 self.state.current_revision = Some(revision);
                             }
@@ -961,6 +1339,7 @@ impl<'a> RunEngine<'a> {
                         _ => Some(err.clone()),
                     };
                     self.record_action_finished(&action, status, error.as_ref())?;
+                    self.journal_set_status(&action.action_id, status, None)?;
                     match err.category() {
                         ErrorCategory::Cancelled => {
                             self.transition(RunState::Cancelled)?;

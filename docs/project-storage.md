@@ -1,13 +1,16 @@
 # Project storage
 
-**Implements:** LM-003 (DESIGN.md sections 6, 11, 13).
-**Code:** `crates/core/src/storage.rs` (`ProjectStore`, `StorageError`).
+**Implements:** LM-003 (DESIGN.md sections 6, 11, 13); LM-015 crash recovery
+and revision reconciliation (DESIGN.md 7.3, 11, 13).
+**Code:** `crates/core/src/storage.rs` (`ProjectStore`, `StorageError`);
+`crates/core/src/recovery.rs` (`audit`, `import_artifact`,
+`recover_stale_lock`, `cleanup_stale_temp_files`).
 **Contract rules:** `docs/contract-compatibility.md`.
 
 This document describes the portable project format: layout, wire format,
 atomic writes, the locking strategy, the migration policy and the path
-security rules. It is normative for LM-003 behavior; crash reconciliation and
-external-edit handling are LM-015 scope.
+security rules. It is normative for LM-003 behavior; LM-015 adds the crash
+reconciliation and external-edit handling of section 8.
 
 ## 1. Layout
 
@@ -19,7 +22,14 @@ project/
   project.lock      exclusive writer lock (see section 4)
   references/       reference content
   revisions/        immutable revision records, one <revision_id>.json per file
-  runs/             run records
+  runs/             run directories, one <run_id>/ per run:
+                      run.json         run record
+                      run_state.json   state cache (LM-005)
+                      events.jsonl     append-only event log (LM-005)
+                      actions.json     action journal (LM-015, section 8)
+                      cancel           durable cancellation marker (LM-005)
+                      work/            workflow working state (LM-010;
+                                       deliberately retained)
   exports/          exported artifacts
   evidence/         evidence files
 ```
@@ -58,6 +68,14 @@ On any failure the temporary file is removed and the previous target is left
 untouched. Failed writes surface as `StorageError::Io`
 (category `internal_fault`); the project remains openable and valid.
 
+The same mechanism persists the LM-015 action journal
+(`runs/<run_id>/actions.json`), so a crash leaves either the previous journal
+or the new one on disk — never a partially written journal. A crash between
+the temporary write and the rename leaves the sibling temporary file behind;
+the recovery audit (section 8) reports such orphaned residue and removes it
+only explicitly, when the writer pid recorded in the file name is verifiably
+not alive.
+
 ## 4. Locking strategy
 
 Concurrent writers are coordinated with a single exclusive lock file,
@@ -73,10 +91,16 @@ Concurrent writers are coordinated with a single exclusive lock file,
   they do not defend against foreign processes writing the directory.
 - **Release:** dropping the `ProjectLock` guard removes the lock file.
 - **Stale locks:** locks left by crashed processes are **not** broken
-  automatically. Deleting a live lock can allow two writers to commit
-  conflicting revisions; safe stale-lock detection and recovery is LM-015
-  crash-reconciliation scope. Until then, a stale lock must be removed
-  manually after confirming no writer is alive.
+  automatically: deleting a live lock can allow two writers to commit
+  conflicting revisions. LM-015 detection is evidence-based: the recovery
+  audit (`recovery::audit`) flags a lock as stale only when the writer pid
+  recorded inside it is verifiably not alive (`recovery::process_alive`;
+  `/proc` on Linux, unverifiable elsewhere). Removal is explicit and
+  user-confirmed: `recovery::recover_stale_lock` re-reads the lock first and
+  refuses when the holder changed since inspection or is verifiably alive;
+  it removes the lock only on an exact pid match with a dead holder (or,
+  where liveness is unverifiable, on the caller's explicit confirmation of
+  the observed pid).
 
 Writes to `project.json` and revision files should be performed while holding
 the lock; `save_revision` does not acquire the lock itself, so callers
@@ -113,7 +137,8 @@ enforces, in order:
    (or Windows junction) pointing outside the project is rejected. Symlinks
    entirely inside the project resolve normally. There is a residual
    time-of-check/time-of-use window between resolution and file access;
-   closing it fully (and handling external edits) is LM-015 scope.
+   external edits to recorded artifacts are detected by hash and handled
+   explicitly by the LM-015 recovery audit (section 8).
 
 Secrets and machine-specific paths never enter portable content: only
 project-relative paths and content hashes are persisted. Executable locations,
@@ -133,13 +158,111 @@ credentials and absolute host paths belong outside the project directory.
   difference, `StorageError::NotFound` when missing).
 
 Hash mismatch means the file changed outside LibreModeler. LM-003 reports it
-as a structured error; prompting for explicit import or reconciliation is
-LM-015 scope (DESIGN.md 11.2).
+as a structured error. LM-015 adds the tolerant recovery audit
+(`recovery::audit`, section 8), which detects external edits by hash without
+failing closed on the rest of the project, and the explicit import
+(`recovery::import_artifact`), which re-hashes the edited file and updates
+its artifact record atomically; the edited file itself is never written
+(DESIGN.md 11.2).
 
-## 8. Limitations
+## 8. Crash recovery and reconciliation (LM-015)
+
+DESIGN.md 11.3: "After interruption, inspect persisted artifacts and
+operation IDs before retrying. Operations that cannot be safely repeated must
+require reconciliation or restoration." The LM-015 layer around the storage
+primitives implements this without ever silently repairing or deleting user
+assets.
+
+### 8.1 Action journal
+
+Each run carries a durable action journal, `runs/<run_id>/actions.json`:
+one entry per scheduled action, embedding the planned action (the intent
+record) plus a lifecycle status:
+
+- `queued` — intent persisted, operation not dispatched yet. Safe to execute
+  exactly once on resume.
+- `running` — dispatched; the operation may or may not have run.
+- `succeeded` / `failed` / `cancelled` — completion confirmed and persisted;
+  never repeated.
+
+The engine writes the journal atomically at every lifecycle point, in this
+order around each side effect: durable `action_started` event → journal
+`running` marker → dispatch → durable `action_finished` event → journal
+terminal write. Every crash window therefore leaves a decidable state:
+
+| Crash between | Durable state | Resume behaviour |
+|---|---|---|
+| journal intent and dispatch | entry `queued`, no events | executes exactly once |
+| `running` marker and dispatch | entry `running`, no completion event | uncertain — user decision required |
+| dispatch and `action_finished` event | entry `running`, no completion event | uncertain — user decision required |
+| `action_finished` event and journal write | entry `running`, completion event survives | confirmed complete — never repeated |
+
+The whole journal is rewritten clone-commit: the in-memory journal changes
+only when the atomic write succeeded, so a failed write changes nothing.
+
+### 8.2 Resume reconciliation and user decisions
+
+`RunEngine::load` rebuilds the pending queue from the journal and reconciles
+`running` entries against the append-only event log (the fsync-durable
+authority): a surviving `action_finished` event confirms the operation ran to
+a terminal status before the interruption (no repeat); without one, the
+outcome is uncertain.
+
+A run with uncertain actions refuses to resume: `run_pending` records a
+durable `UserDecisionRequested` event and returns a structured error. The
+user resolves each action with `resolve_interrupted`:
+
+- `Retry` — explicit authorization to repeat the side effect after
+  inspecting the evidence; the action re-enters the pending queue at the
+  front and executes exactly once more.
+- `Skip` — the user accepts the uncertainty; the entry is recorded as
+  `cancelled` with a note and the action is never repeated.
+
+The decision event is persisted before the journal update, so a crash between
+the two leaves the action interrupted again: the decision is re-recorded and
+never silently lost.
+
+### 8.3 Recovery audit
+
+`recovery::audit` is a read-only, tolerant sweep: each persisted document is
+parsed on its own, so one corrupt file never hides the rest, and nothing is
+repaired or deleted. Finding kinds (`FindingKind`):
+
+| Kind | Condition | Explicit remedy |
+|---|---|---|
+| `ExternallyEdited` | recorded artifact hash differs from file content | `import_artifact` or manual reconciliation |
+| `MissingArtifact` | recorded artifact file is absent | evidence; never recreated |
+| `UnrecordedRevisionFile` | file under `revisions/<id>/` referenced by no artifact record | evidence; preserved for inspection |
+| `InterruptedAction` | journal entry `running` without a completion event | `resolve_interrupted` (section 8.2) |
+| `StaleLock` | `project.lock` names a verifiably dead writer pid | `recover_stale_lock` (section 4) |
+| `StaleTempFile` | atomic-write temp file names a verifiably dead writer pid | `cleanup_stale_temp_files` |
+| `CorruptDocument` | document unreadable, invalid or misattributed | evidence; preserved byte-for-byte |
+
+The workflow's `runs/<run_id>/work/` staging area is deliberately not
+flagged: those files are working artifacts of the LM-010 flow, not
+recoverable conditions.
+
+### 8.4 Explicit import and safe cleanup
+
+`recovery::import_artifact` imports an external edit: it re-hashes the file
+at its recorded project-relative path and updates the artifact record's
+`sha256` in the revision document, replaced atomically. The artifact file is
+never written — restoring pre-edit content is a user action (for example
+re-running the workflow, which produces a new revision). A missing file is
+refused (there is no hash to import).
+
+`recovery::cleanup_stale_temp_files` removes only regular files matching the
+atomic-write pattern `.<name>.<pid>.tmp` whose writer pid is verifiably not
+alive. Live-pid files, unverifiable-pid files (platforms without a
+dependency-free liveness check), non-matching files and directories are
+preserved as evidence.
+
+## 9. Limitations
 
 - Locking is advisory and single-file; no lock queue, no fencing tokens.
-- Stale-lock recovery and crash reconciliation are deferred to LM-015.
+- Process liveness is verifiable on Linux only (`/proc`); on other supported
+  platforms stale-lock recovery and temp-file cleanup are gated by the
+  caller's explicit confirmation of the observed pid.
 - Directory fsync durability is attempted on Unix only; Windows durability
   semantics are best-effort.
 - Windows junction behavior is implemented via canonicalization but is not
