@@ -71,7 +71,11 @@ fn live_endpoint_smoke() {
     }
 
     // 2. One small text completion through the full path (build, send,
-    //    parse, validate).
+    //    parse, validate). The token budget leaves headroom for
+    //    reasoning models, which emit `reasoning_content` before the
+    //    final content: a 16-token budget was observed to truncate
+    //    mid-reasoning (`finish=Length`, empty content) against a real
+    //    reasoning endpoint, which would silently weaken this check.
     let request = ProviderRequest::try_new(
         vec![
             ProviderMessage::try_new(
@@ -80,7 +84,7 @@ fn live_endpoint_smoke() {
             )
             .expect("valid probe message"),
         ],
-        GenerationLimits::try_new(Some(16), None).expect("valid limits"),
+        GenerationLimits::try_new(Some(64), None).expect("valid limits"),
     )
     .expect("valid request");
     let response = adapter
@@ -91,7 +95,13 @@ fn live_endpoint_smoke() {
         response.finish_reason, response.model, response.text
     );
     assert!(
-        response.text.is_some(),
-        "live endpoint must return some content for a trivial prompt"
+        response
+            .text
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty()),
+        "live endpoint must return visible content for a trivial prompt \
+         (got {:?}); if the endpoint is a reasoning model, raise the \
+         token budget above",
+        response.text
     );
 }
