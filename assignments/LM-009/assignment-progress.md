@@ -1,6 +1,6 @@
 # LM-009 — Progress
 
-**Status**  In progress
+**Status**  Complete
 
 ## Plan
 
@@ -39,8 +39,8 @@ Objective: produce traceable orthographic and perspective inspection images (DES
 | A002 | Acceptance criteria | Tests verify image dimensions, camera metadata and revision association | Real-Blender test | IHDR == requested dims; camera rotation matches the view table; `revision_hash` == accepted revision before and after (read-only); identical renders → identical image hash | IHDR == (96, 72) asserted for every view; camera rotation/position asserted against the contract table; `revision_sha256` == accepted revision, unchanged after all renders; `real_blender_renders_are_deterministic`: two renders → identical normalized file bytes and image hash | `evidence/05-real-blender-checks.log` | VERIFIED |
 | A003 | Acceptance criteria | Missing or failed renders cannot be reported as successful visual inspection | Fake tests | Bridge "success" with missing/empty/non-PNG/wrong-dims file → `BackendFailure`; no artifact; bridge-reported errors propagate structured | `render_view_missing_or_bad_output_fails_closed` (missing/empty/garbage/wrongdims → `BackendFailure`), `render_view_lying_backend_cannot_pass_as_inspection` (saved=true / wrong view → `BackendFailure`), `render_view_rejects_bad_state_and_args_before_spawning` (`InvalidInput`, zero job dirs); real `real_blender_failed_render_cannot_pass_as_inspection` (corrupt scene → structured error, no output artifact) | `evidence/05-real-blender-checks.log`, `evidence/06-fake-executable-checks.log` | VERIFIED |
 | D001 | Verification | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, pack verify | CLI | exit 0 each (with `timeout --kill-after=5s`) | fmt exit 0; clippy `-D warnings` exit 0; `cargo test --workspace` exit 0, **249 passed / 0 failed / 0 ignored**; pack verify exit 0 ("Pack valid: 34 assignments"); schema check exit 0 ("SCHEMA CHECK PASSED") | `evidence/00-fmt.log`, `evidence/01-clippy.log`, `evidence/02-test-workspace.log`, `evidence/03-pack-verify.log`, `evidence/04-schema-check.log` | VERIFIED |
-| D002 | Deliverable | Evidence saved under `assignments/LM-009/evidence/` | Inspection | Logs present (dir git-ignored; only `.gitkeep` tracked); large assets excluded with documented reproduction commands + hashes | `00`–`07` present: fmt, clippy, workspace tests, pack verify, schema check, real-Blender checks (4 passed), fake-executable checks (22+37 passed), bridge e2e probe (94 PASS / 0 FAIL). No large assets committed; rendered PNGs live only under `/tmp/opencode/lm009_probe/` (reproduce via the documented probe/e2e scripts) | `evidence/` directory listing | VERIFIED |
-| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Implementation commit pushed, CI-green; progress-only commit closes the register | TBD — filled in the closing progress commit | `gh run list`, git log | Pending |
+| D002 | Deliverable | Evidence saved under `assignments/LM-009/evidence/` | Inspection | Logs present (dir git-ignored; only `.gitkeep` tracked); large assets excluded with documented reproduction commands + hashes | `00`–`08` present: fmt, clippy, workspace tests, pack verify, schema check, real-Blender checks (4 passed), fake-executable checks (22+37 passed), bridge e2e probe (94 PASS / 0 FAIL), CI run log + summary (success on the implementation SHA). No large assets committed; rendered PNGs live only under `/tmp/opencode/lm009_probe/` (reproduce via the documented probe/e2e scripts) | `evidence/` directory listing | VERIFIED |
+| D003 | Deliverable | `assignment-progress.md` updated; work committed and pushed | Inspection | Implementation commit pushed, CI-green; progress-only commit closes the register | Implementation commit `1481a50108a5bfbb07a8e670dd1ea645af45a4ba` pushed to `origin/main`; CI run `52416335876` completed **success** on that SHA; this progress-only commit closes the register | `evidence/08-ci-implementation-summary.json`, git log | VERIFIED |
 
 ## Work completed
 
@@ -65,7 +65,7 @@ Commands (all under `timeout --kill-after=5s`), working tree at this register's 
 - `python3 tools/check_bridge_schema.py` → exit 0, "SCHEMA CHECK PASSED" (`evidence/04`).
 - `python3 tools/verify_assignment_pack.py` → exit 0, "Pack valid: 34 assignments" (`evidence/03`).
 
-Environment: Blender 5.3.0 (`/usr/local/bin/blender`), system python3. CI has no Blender — the real-Blender suites skip there; the local runs above are the acceptance execution evidence. CI (remote verification of the pushed implementation commit): TBD — filled in the closing progress commit.
+Environment: Blender 5.3.0 (`/usr/local/bin/blender`), system python3. CI has no Blender — the real-Blender suites skip there; the local runs above are the acceptance execution evidence. CI (remote verification of the pushed implementation commit): `gh run watch 52416335876 --exit-status` on commit `1481a50108a5bfbb07a8e670dd1ea645af45a4ba` → `status: completed`, `conclusion: success` (`evidence/08-ci-implementation-summary.json`). The closing progress-only commit is watched on its own CI run after push (result recorded in the handoff report; a register-only commit cannot cite its own run).
 
 ## Decisions and limitations
 
