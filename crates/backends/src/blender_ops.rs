@@ -29,11 +29,15 @@
 //!   [`StagedScene::accepted_revision_hash`] exposes its SHA-256 so tests
 //!   can prove rejected operations leave the accepted revision unchanged.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use libremodeler_core::ContractError;
 use libremodeler_core::RenderView;
+use libremodeler_core::asset_delivery::{
+    ExportedObjectEvidence, GltfContainerCounts, ReimportedObjectEvidence, SceneUnitFacts,
+};
 use libremodeler_core::checks::{
     CheckReport, GeometryMeasurements, PromotionDecision, decide_promotion,
 };
@@ -96,6 +100,28 @@ pub const OP_UV_UNWRAP: &str = "mesh.uv_unwrap";
 /// Bridge operation name: validate the UV assignment of one tracked mesh
 /// object (read-only; LM-020; docs/uv.md).
 pub const OP_UV_VALIDATE: &str = "mesh.uv_validate";
+/// Bridge operation name: export tracked mesh objects to a new artifact
+/// path (LM-021; DESIGN.md 8.1, 11.2; docs/export.md).
+pub const OP_ASSET_EXPORT: &str = "asset.export";
+/// Bridge operation name: import an artifact into an isolated workspace
+/// and measure it (LM-021; docs/export.md).
+pub const OP_ASSET_REIMPORT: &str = "asset.reimport";
+/// The tested export format set (LM-021: "advertise other formats only
+/// when tested"). Mirrors the bridge's `TESTED_EXPORT_FORMATS`; a format
+/// enters the set only after the real-Blender export → re-import
+/// fidelity evaluation (`crates/backends/tests/export_real.rs`) and
+/// docs/export.md. FBX/STL/STEP require separate capability/fidelity
+/// evaluation (LM-021 scope boundary) and are deliberately absent.
+pub const TESTED_EXPORT_FORMATS: [&str; 1] = ["glb"];
+/// Artifact extension per tested format (mirrors the bridge's
+/// `EXPORT_FORMAT_EXTENSIONS`).
+#[must_use]
+pub fn export_format_extension(format: &str) -> Option<&'static str> {
+    match format {
+        "glb" => Some(".glb"),
+        _ => None,
+    }
+}
 /// Upper bound on render dimensions in pixels, mirrored by the bridge
 /// (LM-009).
 pub const MAX_DIMENSION_PX: u32 = 16_384;
@@ -748,6 +774,131 @@ pub fn uv_validate_request(
             "scene_path": scene,
             "object_id": object_id.as_str(),
         })),
+    ))
+}
+
+/// Validates and normalizes an artifact target path for an export
+/// payload.
+///
+/// Artifact paths travel through the JSON protocol as (lossy) strings
+/// and must be absolute, carry the format's extension, and differ from
+/// the native scene path (DESIGN.md 11.2: deliverables never replace
+/// native sources).
+fn artifact_path_string(
+    target: &Path,
+    extension: &str,
+    field: &str,
+) -> Result<String, ContractError> {
+    if !target.is_absolute() {
+        return Err(ContractError::invalid_field(
+            field,
+            format!("must be an absolute path, got '{}'", target.display()),
+        ));
+    }
+    let normalized = target.to_string_lossy().into_owned();
+    if !normalized.ends_with(extension) {
+        return Err(ContractError::invalid_field(
+            field,
+            format!("must end with {extension}, got '{}'", target.display()),
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Builds a validated `asset.export` request (LM-021).
+///
+/// Pre-spawn gates mirror the bridge contract so a bad request never
+/// reaches Blender:
+///
+/// - `format` must be in [`TESTED_EXPORT_FORMATS`] (the tested set;
+///   anything else is a typed missing-capability error — DESIGN.md 8.1
+///   "supported formats");
+/// - `target_path` must be absolute, carry the format's extension and
+///   differ from the native scene path (DESIGN.md 11.2);
+/// - `object_ids` must be duplicate-free (an empty slice omits the
+///   field: export every tracked mesh object).
+///
+/// The new-path-by-default policy itself (existing target refused
+/// unless `overwrite` is true) is enforced by the bridge, where the
+/// filesystem state is observed.
+///
+/// # Errors
+///
+/// [`ContractError::MissingCapability`] for an untested format;
+/// [`ContractError::InvalidField`] / [`ContractError::NonFiniteNumber`]
+/// for malformed paths or duplicate object ids.
+pub fn asset_export_request(
+    scene_path: &Path,
+    object_ids: &[ObjectId],
+    format: &str,
+    target_path: &Path,
+    overwrite: bool,
+) -> Result<BridgeRequest, ContractError> {
+    let scene = scene_path_string(scene_path)?;
+    if !TESTED_EXPORT_FORMATS.contains(&format) {
+        return Err(ContractError::missing_capability(format!(
+            "export format '{format}' is not in the tested set {} (formats are \
+             advertised only after the export/re-import fidelity evaluation; \
+             docs/export.md)",
+            TESTED_EXPORT_FORMATS.join(", ")
+        )));
+    }
+    let extension = export_format_extension(format).expect("every tested format has an extension");
+    let target = artifact_path_string(target_path, extension, "target_path")?;
+    if target == scene {
+        return Err(ContractError::invalid_field(
+            "target_path",
+            "must differ from the native scene_path",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in object_ids {
+        if !seen.insert(id.as_str()) {
+            return Err(ContractError::invalid_field(
+                "object_ids",
+                format!("contains duplicate id '{}'", id.as_str()),
+            ));
+        }
+    }
+    let mut payload = json!({
+        "scene_path": scene,
+        "format": format,
+        "target_path": target,
+        "overwrite": overwrite,
+    });
+    if !object_ids.is_empty() {
+        let ids: Vec<&str> = object_ids.iter().map(ObjectId::as_str).collect();
+        payload
+            .as_object_mut()
+            .expect("json object")
+            .insert("object_ids".to_string(), json!(ids));
+    }
+    Ok(BridgeRequest::new(OP_ASSET_EXPORT, Some(payload)))
+}
+
+/// Builds a validated `asset.reimport` request (LM-021).
+///
+/// The payload carries **no scene path**: re-import runs in an isolated
+/// workspace (a fresh factory-startup Blender process that never loads
+/// the native file). Pre-spawn gates: absolute path, `.glb` extension,
+/// and an existing file (fail fast before the job is spawned; the
+/// bridge re-checks).
+///
+/// # Errors
+///
+/// [`ContractError::InvalidField`] for a malformed path or a missing
+/// artifact.
+pub fn asset_reimport_request(glb_path: &Path) -> Result<BridgeRequest, ContractError> {
+    let path = artifact_path_string(glb_path, ".glb", "glb_path")?;
+    if !glb_path.is_file() {
+        return Err(ContractError::invalid_field(
+            "glb_path",
+            format!("artifact does not exist: '{}'", glb_path.display()),
+        ));
+    }
+    Ok(BridgeRequest::new(
+        OP_ASSET_REIMPORT,
+        Some(json!({ "glb_path": path })),
     ))
 }
 
@@ -1938,6 +2089,94 @@ pub fn uv_unwrap_result(response: &BridgeResponse) -> Result<UvUnwrapResult, Con
 /// typed schema.
 pub fn uv_validate_result(response: &BridgeResponse) -> Result<UvValidateResult, ContractError> {
     parse_result(response, OP_UV_VALIDATE)
+}
+
+// ---------------------------------------------------------------------------
+// Asset delivery: GLB export + isolated re-import (LM-021)
+// ---------------------------------------------------------------------------
+
+/// Parsed result of an `asset.export` job (LM-021).
+///
+/// The per-object facts and container facts reuse the core evidence
+/// types ([`ExportedObjectEvidence`], [`GltfContainerCounts`],
+/// [`SceneUnitFacts`]) because the bridge emits exactly their wire
+/// shapes; a caller assembles them into a core `DeliveryReport`
+/// (report assembly lives in the caller, not in this crate).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssetExportResult {
+    /// Operation echo (`asset.export`).
+    pub operation: String,
+    /// The staged native scene path that was read (never written).
+    pub scene_path: String,
+    /// Whether an existing file was opened (false = cleared empty scene).
+    pub scene_loaded: bool,
+    /// Export format token (always in [`TESTED_EXPORT_FORMATS`]).
+    pub format: String,
+    /// Absolute path of the placed artifact.
+    pub target_path: String,
+    /// Artifact size in bytes.
+    pub byte_size: u64,
+    /// SHA-256 (64 lowercase hex) of the artifact bytes.
+    pub sha256: String,
+    /// glTF asset version reported by the container (e.g. `2.0`).
+    pub gltf_version: String,
+    /// glTF generator string reported by the container.
+    pub gltf_generator: String,
+    /// Mesh/material/image/node counts inside the glTF container.
+    pub gltf_counts: GltfContainerCounts,
+    /// Scene unit settings recorded at export time.
+    pub scene_units: SceneUnitFacts,
+    /// Per-object facts measured on the native scene at export time
+    /// (pre-export; doubles as the native-source evidence).
+    pub objects: Vec<ExportedObjectEvidence>,
+    /// Warnings the bridge raised (non-empty entries).
+    pub warnings: Vec<String>,
+    /// Always false: export never saves the native scene (DESIGN.md
+    /// 11.2 native preservation).
+    pub saved: bool,
+}
+
+/// Parsed result of an `asset.reimport` job (LM-021).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssetReimportResult {
+    /// Operation echo (`asset.reimport`).
+    pub operation: String,
+    /// Absolute path of the artifact that was imported.
+    pub glb_path: String,
+    /// Datablock counts removed from the factory-startup scene before
+    /// the import (isolation evidence), keyed `objects` / `meshes` /
+    /// `materials` / `images`.
+    pub cleared_datablocks: BTreeMap<String, u64>,
+    /// Number of mesh objects the import produced.
+    pub imported_object_count: usize,
+    /// Per-object measurements of the isolated workspace.
+    pub objects: Vec<ReimportedObjectEvidence>,
+    /// Always false: re-import is read-only, like `mesh.uv_validate`.
+    pub saved: bool,
+}
+
+/// Parses an `asset.export` result.
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response carries no result,
+/// the operation echo does not match, or the document does not match the
+/// typed schema.
+pub fn asset_export_result(response: &BridgeResponse) -> Result<AssetExportResult, ContractError> {
+    parse_result(response, OP_ASSET_EXPORT)
+}
+
+/// Parses an `asset.reimport` result.
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response carries no result,
+/// the operation echo does not match, or the document does not match the
+/// typed schema.
+pub fn asset_reimport_result(
+    response: &BridgeResponse,
+) -> Result<AssetReimportResult, ContractError> {
+    parse_result(response, OP_ASSET_REIMPORT)
 }
 
 // ---------------------------------------------------------------------------
@@ -3895,5 +4134,209 @@ mod tests {
         let parsed = apply_modifiers_result(&empty).expect("parses");
         assert!(parsed.applied.is_empty());
         assert_eq!(parsed.topology.vertices_after, 8);
+    }
+    #[test]
+    fn asset_export_request_validates_before_spawning() {
+        let scene = scene();
+        let target = PathBuf::from("/tmp/lm021-unit/out/scene.glb");
+
+        // The fully valid request: every relevant field present, object_ids
+        // omitted when empty (export every tracked mesh object).
+        let request =
+            asset_export_request(&scene, &[], "glb", &target, false).expect("valid request");
+        assert_eq!(request.operation, OP_ASSET_EXPORT);
+        let payload = request.payload.expect("payload");
+        assert_eq!(payload["scene_path"], "/tmp/lm007-unit/scene.blend");
+        assert_eq!(payload["format"], "glb");
+        assert_eq!(payload["target_path"], "/tmp/lm021-unit/out/scene.glb");
+        assert_eq!(payload["overwrite"], false);
+        assert!(payload.get("object_ids").is_none());
+
+        // Untested formats are a typed missing capability, never a silent
+        // write (LM-021: advertise formats only when tested).
+        let error = asset_export_request(&scene, &[], "stl", &target, false).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::MissingCapability);
+        assert!(error.to_string().contains("stl"));
+        let error = asset_export_request(&scene, &[], "FBX", &target, false).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::MissingCapability);
+
+        // Malformed targets are refused before any job spawns.
+        let relative = PathBuf::from("out/scene.glb");
+        assert_eq!(
+            asset_export_request(&scene, &[], "glb", &relative, false)
+                .unwrap_err()
+                .category(),
+            ErrorCategory::InvalidInput
+        );
+        let wrong_extension = PathBuf::from("/tmp/lm021-unit/out/scene.stl");
+        assert!(asset_export_request(&scene, &[], "glb", &wrong_extension, false).is_err());
+        // The artifact may never replace the native scene (DESIGN.md 11.2).
+        let same = PathBuf::from("/tmp/lm007-unit/scene.blend");
+        assert!(asset_export_request(&scene, &[], "glb", &same, false).is_err());
+
+        // Duplicate object ids are refused; a valid selection serializes.
+        let ids = [object_id("cube-1"), object_id("cube-1")];
+        assert!(asset_export_request(&scene, &ids, "glb", &target, false).is_err());
+        let ids = [object_id("cube-1"), object_id("plane-1")];
+        let request = asset_export_request(&scene, &ids, "glb", &target, true).expect("valid");
+        let payload = request.payload.expect("payload");
+        assert_eq!(payload["object_ids"], json!(["cube-1", "plane-1"]));
+        assert_eq!(payload["overwrite"], true);
+    }
+
+    #[test]
+    fn asset_reimport_request_validates_before_spawning() {
+        // The payload carries no scene path: re-import is isolated.
+        let root = unit_temp_dir("asset-reimport");
+        let artifact = root.join("scene.glb");
+        std::fs::write(&artifact, b"glTF").expect("write placeholder artifact");
+
+        let request = asset_reimport_request(&artifact).expect("valid request");
+        assert_eq!(request.operation, OP_ASSET_REIMPORT);
+        let payload = request.payload.expect("payload");
+        assert_eq!(payload["glb_path"], artifact.to_string_lossy().as_ref());
+        assert!(payload.get("scene_path").is_none());
+
+        let relative = PathBuf::from("scene.glb");
+        assert_eq!(
+            asset_reimport_request(&relative).unwrap_err().category(),
+            ErrorCategory::InvalidInput
+        );
+        let wrong_extension = root.join("scene.stl");
+        std::fs::write(&wrong_extension, b"stub").expect("write stub");
+        assert!(asset_reimport_request(&wrong_extension).is_err());
+        // Missing artifacts fail fast, before the job spawns.
+        let missing = root.join("missing.glb");
+        let error = asset_reimport_request(&missing).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("missing.glb"));
+    }
+
+    #[test]
+    fn asset_results_parse_typed_documents() {
+        // A successful export: container facts, units, per-object evidence.
+        let response = response_with(json!({
+            "operation": "asset.export",
+            "scene_path": "/tmp/lm021-unit/scene.blend",
+            "scene_loaded": true,
+            "format": "glb",
+            "target_path": "/tmp/lm021-unit/out/scene.glb",
+            "byte_size": 1948,
+            "sha256": "ab".repeat(32),
+            "gltf_version": "2.0",
+            "gltf_generator": "Khronos glTF Blender I/O v5.3.43",
+            "gltf_counts": {
+                "meshes": 1, "materials": 1, "images": 1, "nodes": 1,
+            },
+            "scene_units": {
+                "system": "METRIC", "scale_length": 1.0, "length_unit": "METERS",
+            },
+            "objects": [{
+                "object_id": "cube-1",
+                "name": "Cube",
+                "vertex_count": 24,
+                "face_count": 6,
+                "loop_count": 24,
+                "triangle_count": 12,
+                "dimensions_m": [2.0, 2.0, 2.0],
+                "uv_layers": ["UVMap"],
+                "modifier_count": 0,
+                "materials": [{
+                    "name": "painted",
+                    "base_color": [0.9, 0.2, 0.1, 1.0],
+                    "roughness": 0.5,
+                    "metallic": 0.0,
+                    "images": [{
+                        "name": "albedo",
+                        "source_path": "/tmp/lm021-unit/textures/albedo.png",
+                        "colorspace": "sRGB",
+                        "width_px": 4,
+                        "height_px": 4,
+                    }],
+                }],
+            }],
+            "warnings": [],
+            "saved": false,
+        }));
+        let parsed = asset_export_result(&response).expect("parses");
+        assert_eq!(parsed.operation, OP_ASSET_EXPORT);
+        assert!(parsed.scene_loaded);
+        assert_eq!(parsed.format, "glb");
+        assert_eq!(parsed.byte_size, 1948);
+        assert_eq!(parsed.gltf_counts.images, 1);
+        assert_eq!(parsed.scene_units.scale_length, 1.0);
+        assert_eq!(parsed.objects.len(), 1);
+        assert_eq!(parsed.objects[0].triangle_count, 12);
+        assert_eq!(parsed.objects[0].materials[0].images[0].colorspace, "sRGB");
+        assert!(!parsed.saved);
+
+        // A successful re-import: isolation evidence plus measurements.
+        let response = response_with(json!({
+            "operation": "asset.reimport",
+            "glb_path": "/tmp/lm021-unit/out/scene.glb",
+            "cleared_datablocks": {
+                "objects": 3, "meshes": 1, "materials": 2, "images": 2,
+            },
+            "imported_object_count": 1,
+            "objects": [{
+                "name": "Cube",
+                "vertex_count": 24,
+                "edge_count": 36,
+                "face_count": 12,
+                "loop_count": 36,
+                "triangle_count": 12,
+                "dimensions_m": [2.0, 2.0, 2.0],
+                "bounds_min_m": [-1.0, -1.0, -1.0],
+                "bounds_max_m": [1.0, 1.0, 1.0],
+                "uv_layers": ["UVMap"],
+                "materials": [{
+                    "name": "painted",
+                    "base_color": [0.9, 0.2, 0.1, 1.0],
+                    "roughness": 0.5,
+                    "metallic": 0.0,
+                    "images": [{
+                        "name": "albedo",
+                        "colorspace": "sRGB",
+                        "width_px": 4,
+                        "height_px": 4,
+                        "packed": true,
+                    }],
+                }],
+            }],
+            "saved": false,
+        }));
+        let parsed = asset_reimport_result(&response).expect("parses");
+        assert_eq!(parsed.operation, OP_ASSET_REIMPORT);
+        assert_eq!(parsed.cleared_datablocks.get("objects"), Some(&3));
+        assert_eq!(parsed.imported_object_count, 1);
+        assert_eq!(parsed.objects[0].face_count, 12);
+        assert!(parsed.objects[0].materials[0].images[0].packed);
+        assert!(!parsed.saved);
+
+        // The parsers must not swallow the other operation's document.
+        let export_doc = json!({
+            "operation": "asset.export",
+            "scene_path": "/tmp/x.blend", "scene_loaded": false, "format": "glb",
+            "target_path": "/tmp/x.glb", "byte_size": 1, "sha256": "ab".repeat(32),
+            "gltf_version": "2.0", "gltf_generator": "g",
+            "gltf_counts": {"meshes": 0, "materials": 0, "images": 0, "nodes": 0},
+            "scene_units": {"system": "METRIC", "scale_length": 1.0,
+                            "length_unit": "METERS"},
+            "objects": [], "warnings": [], "saved": false,
+        });
+        assert_eq!(
+            asset_reimport_result(&response_with(export_doc.clone()))
+                .unwrap_err()
+                .category(),
+            ErrorCategory::BackendFailure
+        );
+        assert_eq!(
+            asset_export_result(&response_with(json!({
+                "operation": "asset.reimport",
+            })))
+            .unwrap_err()
+            .category(),
+            ErrorCategory::BackendFailure
+        );
     }
 }

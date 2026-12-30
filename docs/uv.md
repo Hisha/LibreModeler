@@ -15,7 +15,9 @@ method, UV layer assignment tracking, UV validation semantics, the
 missing-UV failure policy for texture deliverables, project-level texture
 dependency tracking, and the bake-capability boundary. It builds on
 [`materials.md`](materials.md) (material intent, safe image resolution,
-material revisions).
+material revisions). The verified UV layer is what the GLB export carries
+into the artifact; the export and re-import checks are documented in
+[`export.md`](export.md).
 
 ## 1. Initial UV method (`mesh.uv_unwrap`)
 

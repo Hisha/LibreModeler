@@ -76,6 +76,7 @@ pub fn describe() -> String {
     format!("{APP_NAME} {}", version())
 }
 
+pub mod asset_delivery;
 pub mod backend;
 pub mod bake;
 pub mod benchmark;
@@ -100,6 +101,13 @@ pub mod texture_deps;
 pub mod units;
 pub mod vision;
 
+pub use asset_delivery::{
+    ComparisonCheck, ConversionAspect, ConversionRecord, DeliveryReport, ExportEvidence,
+    ExportedObjectEvidence, GltfContainerCounts, NativeMaterialEvidence, NativeMaterialImage,
+    NativeObjectEvidence, NativeSourceEvidence, ReimportEvidence, ReimportedMaterialEvidence,
+    ReimportedMaterialImage, ReimportedObjectEvidence, RoundTripComparison, SceneUnitFacts,
+    TOLERANCE_DIMENSIONS_M, TOLERANCE_FACTOR, compare_object,
+};
 pub use backend::{
     BackendAdapter, CancellationToken, ExecutionContext, ExportRequest, ExportResult, HealthStatus,
     InspectedObject, InspectionReport, LifecycleState, RenderArtifact, RenderRequest, RenderView,

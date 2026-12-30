@@ -13,7 +13,9 @@ This document is normative for LM-019 behavior: portable material intent,
 safe image resolution, material revision lineage, and the Blender shading
 realization. Per DESIGN.md 9.1, material *intent* is modeled separately
 from backend-specific shader graphs; the Blender node tree is a
-realization detail, never the source of truth.
+realization detail, never the source of truth. How these materials
+survive a GLB export and re-import check is documented in
+[`export.md`](export.md).
 
 ## 1. Material intent (core)
 

@@ -59,7 +59,9 @@ import hashlib
 import json
 import math
 import os
+import struct
 import sys
+import tempfile
 import unicodedata
 
 PROTOCOL_VERSION = 1
@@ -84,6 +86,8 @@ SUPPORTED_OPERATIONS = (
     "material.assign",
     "mesh.uv_unwrap",
     "mesh.uv_validate",
+    "asset.export",
+    "asset.reimport",
 )
 # The documented initial UV method (LM-020; DESIGN.md 9.1 "validate
 # material assignments and UV availability"; normative docs: docs/uv.md).
@@ -168,6 +172,73 @@ MATERIAL_ID_PROPERTY = "lm_material_id"
 # explicit color space per image; this table realizes it verbatim — no
 # implicit default exists on either side.
 COLOR_SPACES = {"srgb": "sRGB", "non_color": "Non-Color"}
+# Asset delivery (LM-021; DESIGN.md 8.1 "exporting supported formats
+# with conversion warnings", docs/export.md).
+#
+# ``TESTED_EXPORT_FORMATS`` is the advertise-when-tested set: a format
+# is accepted only after it has passed the full export → isolated
+# re-import fidelity evaluation on real Blender (the acceptance suite
+# ``crates/backends/tests/export_real.rs``) and is documented in
+# docs/export.md. FBX/STL/STEP are deliberately absent (LM-021 scope
+# boundary: they require separate capability/fidelity evaluation);
+# requesting one is a structured capability gap, never a silent success
+# or an untested write.
+TESTED_EXPORT_FORMATS = ("glb",)
+# Artifact extension per tested format (the bridge enforces it on both
+# the export target and the re-import source).
+EXPORT_FORMAT_EXTENSIONS = {"glb": ".glb"}
+# Explicit glTF exporter settings (LM-021 design: the export contract
+# passes every relevant parameter explicitly instead of relying on the
+# operator's defaults, so the artifact content is reproducible across
+# Blender builds). Settings whose RNA property the running build does
+# not expose are skipped — there is no default to rely on then; the
+# REQUIRED settings must exist or the build reports a structured
+# capability gap. Probe-verified against real Blender 5.3.0.
+GLTF_EXPORT_SETTINGS = {
+    "export_format": "GLB",
+    # The modifier stack is applied (history does not survive; recorded
+    # as a known geometry loss in the delivery report).
+    "export_apply": True,
+    # glTF is Y-up right-handed: Blender Z-up → artifact Y-up (the
+    # exporter/importer convert transparently; recorded in the report).
+    "export_yup": True,
+    "export_texcoords": True,
+    "export_normals": True,
+    "export_tangents": False,
+    "export_materials": "EXPORT",
+    # AUTO keeps the source image encoding (PNG in → PNG in the GLB).
+    "export_image_format": "AUTO",
+    "export_cameras": False,
+    "export_lights": False,
+    "export_animations": False,
+    "export_skins": False,
+    "export_morph": False,
+    "export_morph_normal": False,
+    "export_morph_tangent": False,
+    # Internal tracking properties (lm_object_id / lm_material_id) stay
+    # out of deliverables.
+    "export_extras": False,
+    "export_attributes": False,
+    "export_gpu_instances": False,
+    "export_draco_mesh_compression_enable": False,
+    "export_meshopt_compression_enable": False,
+    "export_image_add_compressed_images": False,
+    # The bridge enforces its own new-path/overwrite target policy
+    # (DESIGN.md 11.2); Blender's silent overwrite must never fire.
+    "check_existing": False,
+}
+REQUIRED_GLTFS_SETTINGS = (
+    "export_format",
+    "export_apply",
+    "export_yup",
+    "export_texcoords",
+    "export_normals",
+    "export_materials",
+    "check_existing",
+)
+# glTF container magic numbers (GLB header + first chunk).
+GLB_MAGIC = 0x46546C67  # 'glTF'
+GLB_JSON_CHUNK_TYPE = 0x4E4F534A  # 'JSON'
 
 
 class InvalidInputError(ValueError):
@@ -2091,6 +2162,524 @@ def handle_mesh_uv_validate(payload):
     return result
 
 
+# ---------------------------------------------------------------------------
+# Asset delivery: GLB export + isolated re-import (LM-021)
+# ---------------------------------------------------------------------------
+
+
+def require_target_path(payload, key, extension):
+    """Returns the absolute, normalized artifact path with `extension`."""
+    value = require_str(payload, key)
+    if not os.path.isabs(value):
+        raise InvalidInputError("%s must be an absolute path, got %r" % (key, value))
+    value = os.path.abspath(value)
+    if not value.endswith(extension):
+        raise InvalidInputError(
+            "%s must end with %s, got %r" % (key, extension, value)
+        )
+    return value
+
+
+def principled_constants(material):
+    """The material's Principled BSDF constants, or ``None`` per input.
+
+    Returns ``(base_color, roughness, metallic)``. An input reports
+    ``None`` when the material has no Principled BSDF node **or when the
+    input is driven by a node link**: a linked socket's default is not
+    part of the shading result, and the glTF exporter omits the
+    corresponding factor for linked inputs (probe-verified on 5.3.0:
+    ``baseColorTexture`` present, no ``baseColorFactor`` written, and
+    the re-imported socket carries a fresh default with the texture
+    linked). The delivery comparison treats a ``None`` pair as "no
+    portable constant" and a presence mismatch as a failure.
+    """
+    node_tree = material.node_tree
+    if node_tree is None:
+        return None, None, None
+    bsdf = node_tree.nodes.get("Principled BSDF")
+    if bsdf is None:
+        return None, None, None
+    base_color_socket = bsdf.inputs["Base Color"]
+    roughness_socket = bsdf.inputs["Roughness"]
+    metallic_socket = bsdf.inputs["Metallic"]
+    base_color = (
+        None
+        if base_color_socket.is_linked
+        else [_clean(channel) for channel in base_color_socket.default_value]
+    )
+    roughness = (
+        None
+        if roughness_socket.is_linked
+        else _clean(roughness_socket.default_value)
+    )
+    metallic = (
+        None
+        if metallic_socket.is_linked
+        else _clean(metallic_socket.default_value)
+    )
+    return base_color, roughness, metallic
+
+
+def image_node_images(node_tree):
+    """Every distinct image datablock wired into `node_tree`, in node order."""
+    images = []
+    seen = []
+    for node in node_tree.nodes:
+        if node.bl_idname != "ShaderNodeTexImage" or node.image is None:
+            continue
+        image = node.image
+        if any(entry.as_pointer() == image.as_pointer() for entry in seen):
+            continue
+        seen.append(image)
+        images.append(image)
+    return images
+
+
+def collect_native_material_facts(material):
+    """One material's native facts at export time (LM-021).
+
+    The constants and image dependencies are read exactly the way the
+    glTF exporter consumes them (Principled BSDF defaults; image texture
+    nodes), so the native evidence and the re-imported evidence are
+    apples-to-apples for the delivery report comparison.
+    """
+    import bpy
+
+    base_color, roughness, metallic = principled_constants(material)
+    images = []
+    if material.node_tree is not None:
+        for image in image_node_images(material.node_tree):
+            source_path = None
+            if image.filepath:
+                source_path = bpy.path.abspath(image.filepath)
+            images.append(
+                {
+                    "name": image.name,
+                    "source_path": source_path,
+                    "colorspace": image.colorspace_settings.name,
+                    "width_px": int(image.size[0]),
+                    "height_px": int(image.size[1]),
+                }
+            )
+    return {
+        "name": material.name,
+        "base_color": base_color,
+        "roughness": roughness,
+        "metallic": metallic,
+        "images": images,
+    }
+
+
+def collect_reimport_material_facts(material):
+    """One material's facts after re-import into the isolated workspace.
+
+    Mirrors :func:`collect_native_material_facts` plus the packed flag
+    (a GLB embeds images in its buffer, so the external file dependency
+    no longer exists as a file — the dependency conversion record).
+    """
+    base_color, roughness, metallic = principled_constants(material)
+    images = []
+    if material.node_tree is not None:
+        for image in image_node_images(material.node_tree):
+            images.append(
+                {
+                    "name": image.name,
+                    "colorspace": image.colorspace_settings.name,
+                    "width_px": int(image.size[0]),
+                    "height_px": int(image.size[1]),
+                    "packed": image.packed_file is not None,
+                }
+            )
+    return {
+        "name": material.name,
+        "base_color": base_color,
+        "roughness": roughness,
+        "metallic": metallic,
+        "images": images,
+    }
+
+
+def collect_export_object_facts(obj):
+    """Per-object facts measured on the native scene at export time.
+
+    Doubles as the native-source per-object evidence (measurements
+    *before* export) and as the exporter's view of what entered the
+    artifact. ``triangle_count`` is the tessellation-equivalent
+    ``Σ (face vertices − 2)`` — the triangulation-aware comparison basis
+    (glTF primitives are triangles; raw face counts differ by design
+    when the native mesh carries quads).
+    """
+    mesh = obj.data
+    triangle_count = sum(len(face.vertices) - 2 for face in mesh.polygons)
+    materials = []
+    for slot in obj.material_slots:
+        if slot.material is not None:
+            materials.append(collect_native_material_facts(slot.material))
+    return {
+        "object_id": tracked_id(obj),
+        "name": obj.name,
+        "vertex_count": int(len(mesh.vertices)),
+        "face_count": int(len(mesh.polygons)),
+        "loop_count": int(len(mesh.loops)),
+        "triangle_count": int(triangle_count),
+        "dimensions_m": [_clean(dim) for dim in obj.dimensions],
+        "uv_layers": sorted(layer.name for layer in mesh.uv_layers),
+        "modifier_count": int(len(obj.modifiers)),
+        "materials": materials,
+    }
+
+
+def collect_reimport_object_facts(obj):
+    """Per-object measurements of a re-imported object (LM-021).
+
+    World-space bounds follow the ``measure_mesh`` finiteness discipline
+    (LM-008): computed from ``matrix_world @ v.co`` and reported only
+    when every stored coordinate is finite and the world positions are
+    finite; otherwise ``null`` (JSON cannot carry NaN).
+    """
+    mesh = obj.data
+    triangle_count = sum(len(face.vertices) - 2 for face in mesh.polygons)
+    bounds_min = None
+    bounds_max = None
+    world = [obj.matrix_world @ vertex.co for vertex in mesh.vertices]
+    if world and all(
+        math.isfinite(component) for position in world for component in position
+    ):
+        bounds_min = [
+            _clean(min(position[axis] for position in world)) for axis in range(3)
+        ]
+        bounds_max = [
+            _clean(max(position[axis] for position in world)) for axis in range(3)
+        ]
+    materials = []
+    for slot in obj.material_slots:
+        if slot.material is not None:
+            materials.append(collect_reimport_material_facts(slot.material))
+    return {
+        "name": obj.name,
+        "vertex_count": int(len(mesh.vertices)),
+        "edge_count": int(len(mesh.edges)),
+        "face_count": int(len(mesh.polygons)),
+        "loop_count": int(len(mesh.loops)),
+        "triangle_count": int(triangle_count),
+        "dimensions_m": [_clean(dim) for dim in obj.dimensions],
+        "bounds_min_m": bounds_min,
+        "bounds_max_m": bounds_max,
+        "uv_layers": sorted(layer.name for layer in mesh.uv_layers),
+        "materials": materials,
+    }
+
+
+def read_glb_container_facts(data):
+    """glTF container facts from GLB bytes (header + JSON chunk).
+
+    Raises ``RuntimeError`` (mapped to ``backend_failure``) when the
+    written file is not a valid GLB v2 container — the exporter just
+    wrote it, so a malformed container is a backend defect, never client
+    input.
+    """
+    if len(data) < 20:
+        raise RuntimeError("exported GLB is truncated (%d bytes)" % (len(data),))
+    magic, version, total_length = struct.unpack("<III", data[:12])
+    if magic != GLB_MAGIC or version != 2:
+        raise RuntimeError(
+            "exported file is not a GLB v2 container (magic 0x%08X, version %d)"
+            % (magic, version)
+        )
+    chunk_length, chunk_type = struct.unpack("<II", data[12:20])
+    if chunk_type != GLB_JSON_CHUNK_TYPE:
+        raise RuntimeError(
+            "GLB first chunk is not JSON (type 0x%08X)" % (chunk_type,)
+        )
+    if 20 + chunk_length > len(data):
+        raise RuntimeError("GLB JSON chunk exceeds the file length")
+    gltf = json.loads(data[20 : 20 + chunk_length])
+    asset = gltf.get("asset", {})
+    return {
+        "gltf_version": str(asset.get("version", "")),
+        "gltf_generator": str(asset.get("generator", "")),
+        "gltf_counts": {
+            "meshes": len(gltf.get("meshes", [])),
+            "materials": len(gltf.get("materials", [])),
+            "images": len(gltf.get("images", [])),
+            "nodes": len(gltf.get("nodes", [])),
+        },
+    }
+
+
+def handle_asset_export(payload):
+    """Exports tracked mesh objects to a new artifact path (LM-021).
+
+    Read-only against the staged native file: the scene is loaded,
+    measured and exported, but **never saved** (the response's ``saved``
+    field is always false; DESIGN.md 11.2 native preservation). The
+    artifact goes to a **new path by default**: an existing target is
+    refused unless ``overwrite`` is explicitly ``true`` (DESIGN.md
+    11.2: "Export to new paths by default unless overwrite is
+    authorized").
+
+    Placement is race-safe because Blender's exporter silently
+    overwrites (probe-verified): the exporter writes a unique temporary
+    file in the target's directory, then ``os.replace`` (authorized
+    overwrite) or ``os.link`` (default — fails ``EEXIST`` if the target
+    appeared meanwhile) puts it in place, and the temporary file is
+    always removed. Only tested formats are accepted
+    (``TESTED_EXPORT_FORMATS``); anything else is a structured
+    capability gap.
+    """
+    require_payload(payload)
+    reject_unknown_keys(
+        payload,
+        ("scene_path", "object_ids", "format", "target_path", "overwrite"),
+    )
+    scene_path = require_scene_path(payload)
+    export_format = require_str(payload, "format")
+    if export_format not in TESTED_EXPORT_FORMATS:
+        raise CapabilityGapError(
+            "export format %r is not in the tested format set (%s); formats are "
+            "advertised only after the export/re-import fidelity evaluation "
+            "(LM-021, docs/export.md)"
+            % (export_format, ", ".join(TESTED_EXPORT_FORMATS))
+        )
+    target_path = require_target_path(
+        payload, "target_path", EXPORT_FORMAT_EXTENSIONS[export_format]
+    )
+    if target_path == scene_path:
+        raise InvalidInputError("target_path must differ from the native scene_path")
+    overwrite = payload.get("overwrite", False)
+    if not isinstance(overwrite, bool):
+        raise InvalidInputError("overwrite must be a boolean")
+    if os.path.exists(target_path) and not overwrite:
+        raise InvalidInputError(
+            "target %r already exists; export writes to a new path by default "
+            "(DESIGN.md 11.2) — pass overwrite=true to authorize replacing it"
+            % (target_path,)
+        )
+    target_dir = os.path.dirname(target_path)
+    if not os.path.isdir(target_dir):
+        raise InvalidInputError(
+            "target directory does not exist: %r" % (target_dir,)
+        )
+
+    object_ids = None
+    raw_ids = payload.get("object_ids")
+    if raw_ids is not None:
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise InvalidInputError(
+                "object_ids must be a non-empty list of object id tokens"
+            )
+        object_ids = []
+        for index, value in enumerate(raw_ids):
+            if not isinstance(value, str) or not value:
+                raise InvalidInputError(
+                    "object_ids[%d] must be a non-empty string" % (index,)
+                )
+            object_ids.append(validate_object_token(value, "object_ids[%d]" % (index,)))
+        if len(set(object_ids)) != len(object_ids):
+            raise InvalidInputError("object_ids contains duplicates")
+
+    import bpy
+
+    if not os.path.isfile(scene_path):
+        raise InvalidInputError("scene file does not exist: %s" % (scene_path,))
+    scene_loaded = load_scene(scene_path)
+
+    # Resolve and select the export set (all validation runs before the
+    # exporter writes anything).
+    if object_ids is not None:
+        selected = []
+        for object_id in object_ids:
+            obj = find_object_by_id(object_id)
+            if obj is None:
+                raise InvalidInputError(
+                    "object_ids: object '%s' not found in scene" % (object_id,)
+                )
+            if obj.type != "MESH":
+                raise InvalidInputError(
+                    "object_ids: object '%s' is %s, not MESH"
+                    % (object_id, obj.type)
+                )
+            selected.append(obj)
+    else:
+        selected = [obj for obj in bpy.data.objects if obj.type == "MESH"]
+    if not selected:
+        raise InvalidInputError("scene contains no mesh objects to export")
+    # Identity discipline: every exported object must carry a stable
+    # lm_object_id (display names are never identities).
+    untracked = sorted(obj.name for obj in selected if tracked_id(obj) is None)
+    if untracked:
+        raise InvalidInputError(
+            "mesh object(s) without an lm_object_id cannot be exported: %s"
+            % ", ".join(untracked)
+        )
+    for obj in selected:
+        if obj.name not in bpy.context.view_layer.objects:
+            raise InvalidInputError(
+                "object '%s' is not in the view layer and cannot be exported"
+                % (obj.name,)
+            )
+    use_selection = object_ids is not None
+    for obj in bpy.context.view_layer.objects:
+        obj.select_set(False)
+    for obj in selected:
+        obj.select_set(True)
+    bpy.context.view_layer.objects.active = selected[0]
+
+    # Explicit exporter settings (no defaults relied on); a build that
+    # lacks a required setting reports a structured capability gap.
+    rna = bpy.ops.export_scene.gltf.get_rna_type()
+    available = {prop.identifier for prop in rna.properties}
+    missing = [name for name in REQUIRED_GLTFS_SETTINGS if name not in available]
+    if missing:
+        raise CapabilityGapError(
+            "the glTF exporter is missing required settings: %s" % ", ".join(missing)
+        )
+    settings = {
+        name: value for name, value in GLTF_EXPORT_SETTINGS.items() if name in available
+    }
+
+    # Per-object facts are measured on the native scene (pre-export).
+    object_facts = [collect_export_object_facts(obj) for obj in selected]
+
+    # Atomic, race-safe artifact placement (Blender's exporter
+    # overwrites silently; the bridge enforces the target policy). The
+    # temporary name must end in ".glb": the exporter appends the
+    # extension itself to any filepath that lacks it (probe-verified on
+    # 5.3.0), which would move the artifact off the expected temp path.
+    fd, temp_path = tempfile.mkstemp(
+        dir=target_dir, prefix=".lm-export-", suffix=".glb"
+    )
+    os.close(fd)
+    try:
+        outcome = bpy.ops.export_scene.gltf(
+            filepath=temp_path, use_selection=use_selection, **settings
+        )
+        if "FINISHED" not in outcome:
+            raise RuntimeError("glTF exporter returned %r" % (sorted(outcome),))
+        if not os.path.isfile(temp_path) or os.path.getsize(temp_path) == 0:
+            raise RuntimeError(
+                "glTF exporter produced no artifact at %r" % (temp_path,)
+            )
+        if overwrite:
+            os.replace(temp_path, target_path)
+        else:
+            try:
+                os.link(temp_path, target_path)
+            except FileExistsError:
+                raise InvalidInputError(
+                    "target %r appeared during export; export writes to a new "
+                    "path by default (DESIGN.md 11.2)" % (target_path,)
+                )
+            finally:
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
+    except BaseException:
+        # Never leave a stray temporary artifact behind.
+        try:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+
+    with open(target_path, "rb") as handle:
+        data = handle.read()
+    facts = read_glb_container_facts(data)
+
+    # Warnings: image dependencies without UV coordinates cannot map.
+    warnings = []
+    for facts_entry in object_facts:
+        if facts_entry["uv_layers"]:
+            continue
+        image_count = sum(
+            len(material["images"]) for material in facts_entry["materials"]
+        )
+        if image_count:
+            warnings.append(
+                "object '%s': materials reference %d image(s) but the mesh has "
+                "no UV layer; textures will not map"
+                % (facts_entry["object_id"], image_count)
+            )
+
+    units = bpy.context.scene.unit_settings
+    return {
+        "operation": "asset.export",
+        "scene_path": scene_path,
+        "scene_loaded": scene_loaded,
+        "format": export_format,
+        "target_path": target_path,
+        "byte_size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "gltf_version": facts["gltf_version"],
+        "gltf_generator": facts["gltf_generator"],
+        "gltf_counts": facts["gltf_counts"],
+        "scene_units": {
+            "system": units.system,
+            "scale_length": float(units.scale_length),
+            "length_unit": units.length_unit,
+        },
+        "objects": object_facts,
+        "warnings": warnings,
+        # Read-only against the native file: export never saves the scene.
+        "saved": False,
+    }
+
+
+def handle_asset_reimport(payload):
+    """Imports an artifact into an isolated workspace and measures it.
+
+    Isolation (LM-021 requirement 3): this operation **never loads the
+    native scene** — the payload has no ``scene_path`` field at all. The
+    handler first clears the factory-startup scene (every object, then
+    the orphaned meshes/materials/images), so the measurements reflect
+    only what the artifact imported. Like ``mesh.uv_validate`` it is
+    read-only: nothing is saved (the response's ``saved`` field is
+    always false).
+    """
+    require_payload(payload)
+    reject_unknown_keys(payload, ("glb_path",))
+    glb_path = require_target_path(payload, "glb_path", ".glb")
+    if not os.path.isfile(glb_path):
+        raise InvalidInputError("glb file does not exist: %s" % (glb_path,))
+
+    import bpy
+
+    # Clear the startup scene: the import must be the only content.
+    cleared = {}
+    for name, collection in (
+        ("objects", bpy.data.objects),
+        ("meshes", bpy.data.meshes),
+        ("materials", bpy.data.materials),
+        ("images", bpy.data.images),
+    ):
+        count = len(collection)
+        for datablock in list(collection):
+            if name == "objects":
+                collection.remove(datablock, do_unlink=True)
+            else:
+                collection.remove(datablock)
+        cleared[name] = count
+
+    outcome = bpy.ops.import_scene.gltf(filepath=glb_path)
+    if "FINISHED" not in outcome:
+        raise RuntimeError("glTF importer returned %r" % (sorted(outcome),))
+
+    objects = []
+    for obj in sorted(bpy.data.objects, key=lambda item: item.name):
+        if obj.type == "MESH":
+            objects.append(collect_reimport_object_facts(obj))
+
+    return {
+        "operation": "asset.reimport",
+        "glb_path": glb_path,
+        "cleared_datablocks": cleared,
+        "imported_object_count": len(objects),
+        "objects": objects,
+        # Read-only: nothing is saved from the isolated workspace.
+        "saved": False,
+    }
+
+
 def dispatch(operation, payload):
     if operation == "health":
         if payload is not None and not isinstance(payload, dict):
@@ -2130,6 +2719,10 @@ def dispatch(operation, payload):
         return handle_mesh_uv_unwrap(payload)
     if operation == "mesh.uv_validate":
         return handle_mesh_uv_validate(payload)
+    if operation == "asset.export":
+        return handle_asset_export(payload)
+    if operation == "asset.reimport":
+        return handle_asset_reimport(payload)
     # Unreachable: main() validates the operation against SUPPORTED_OPERATIONS.
     raise ValueError("unreachable operation %r" % (operation,))
 

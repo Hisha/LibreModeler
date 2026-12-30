@@ -41,7 +41,9 @@
         "view.render",
         "material.assign",
         "mesh.uv_unwrap",
-        "mesh.uv_validate"
+        "mesh.uv_validate",
+        "asset.export",
+        "asset.reimport"
       ]
     },
     "payload": {
@@ -460,6 +462,50 @@
         "properties": {
           "payload": {
             "$ref": "#/$defs/payloadUvValidate"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "asset.export"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadAssetExport"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "asset.reimport"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadAssetReimport"
           }
         },
         "required": [
@@ -1124,7 +1170,9 @@
                 "view.render",
                 "material.assign",
                 "mesh.uv_unwrap",
-                "mesh.uv_validate"
+                "mesh.uv_validate",
+                "asset.export",
+                "asset.reimport"
               ]
             }
           }
@@ -1152,6 +1200,62 @@
               "description": "Human-readable reason; rejection details name the affected field or object id."
             }
           }
+        }
+      }
+    },
+    "payloadAssetExport": {
+      "description": "Export of tracked mesh objects to a new artifact path (LM-021; DESIGN.md 8.1, 11.2; docs/export.md). Only the tested format set is accepted (glb); any other format is a structured capability gap. The target must be absolute, carry the format's extension, differ from the native scene path, and must not exist unless overwrite is explicitly true — exports write to new paths by default. object_ids selects a subset of tracked mesh objects; omitting it exports every tracked mesh object.",
+      "type": "object",
+      "required": [
+        "scene_path",
+        "format",
+        "target_path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "format": {
+          "description": "Export format token. The bridge accepts only the tested set; this enum mirrors the tested set (LM-021).",
+          "type": "string",
+          "enum": [
+            "glb"
+          ]
+        },
+        "target_path": {
+          "description": "Absolute artifact path carrying the format's extension (`.glb` for glb).",
+          "type": "string",
+          "pattern": "^/.*\\.glb$",
+          "minLength": 2
+        },
+        "object_ids": {
+          "description": "Optional subset of tracked object ids to export; omit to export every tracked mesh object.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/token"
+          },
+          "minItems": 1
+        },
+        "overwrite": {
+          "description": "Explicit authorization to replace an existing target (DESIGN.md 11.2). Omitted or false: an existing target is refused.",
+          "type": "boolean"
+        }
+      }
+    },
+    "payloadAssetReimport": {
+      "description": "Import of an artifact into an isolated workspace for measurement (LM-021; docs/export.md). The payload carries no scene path: the job runs in a fresh factory-startup Blender process that never loads the native file, and the startup scene is cleared before the import. Read-only: the response's saved field is always false.",
+      "type": "object",
+      "required": [
+        "glb_path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "glb_path": {
+          "description": "Absolute path of the artifact to import (must end with `.glb`).",
+          "type": "string",
+          "pattern": "^/.*\\.glb$",
+          "minLength": 2
         }
       }
     }

@@ -338,6 +338,37 @@ VALID = [
             },
         ),
     ),
+    (
+        "asset.export (LM-021 minimal: new-path default, all tracked objects)",
+        req(
+            "asset.export",
+            {
+                "scene_path": SCENE,
+                "format": "glb",
+                "target_path": "/tmp/lm021-schema/out/scene.glb",
+            },
+        ),
+    ),
+    (
+        "asset.export (LM-021 subset selection with authorized overwrite)",
+        req(
+            "asset.export",
+            {
+                "scene_path": SCENE,
+                "format": "glb",
+                "target_path": "/tmp/lm021-schema/out/scene.glb",
+                "object_ids": ["cube-1", "plane-1"],
+                "overwrite": True,
+            },
+        ),
+    ),
+    (
+        "asset.reimport (LM-021 isolated workspace: no scene path)",
+        req(
+            "asset.reimport",
+            {"glb_path": "/tmp/lm021-schema/out/scene.glb"},
+        ),
+    ),
 ]
 
 INVALID = [
@@ -897,6 +928,103 @@ INVALID = [
             },
         ),
     ),
+    (
+        "asset.export untested format (only the tested set is accepted)",
+        req(
+            "asset.export",
+            {
+                "scene_path": SCENE,
+                "format": "stl",
+                "target_path": "/tmp/lm021-schema/out/scene.glb",
+            },
+        ),
+    ),
+    (
+        "asset.export relative target path",
+        req(
+            "asset.export",
+            {
+                "scene_path": SCENE,
+                "format": "glb",
+                "target_path": "out/scene.glb",
+            },
+        ),
+    ),
+    (
+        "asset.export target without the format extension",
+        req(
+            "asset.export",
+            {
+                "scene_path": SCENE,
+                "format": "glb",
+                "target_path": "/tmp/lm021-schema/out/scene.gltf",
+            },
+        ),
+    ),
+    (
+        "asset.export missing target_path",
+        req(
+            "asset.export",
+            {"scene_path": SCENE, "format": "glb"},
+        ),
+    ),
+    (
+        "asset.export empty object_ids",
+        req(
+            "asset.export",
+            {
+                "scene_path": SCENE,
+                "format": "glb",
+                "target_path": "/tmp/lm021-schema/out/scene.glb",
+                "object_ids": [],
+            },
+        ),
+    ),
+    (
+        "asset.export overwrite not a boolean",
+        req(
+            "asset.export",
+            {
+                "scene_path": SCENE,
+                "format": "glb",
+                "target_path": "/tmp/lm021-schema/out/scene.glb",
+                "overwrite": "yes",
+            },
+        ),
+    ),
+    (
+        "asset.export unknown payload field",
+        req(
+            "asset.export",
+            {
+                "scene_path": SCENE,
+                "format": "glb",
+                "target_path": "/tmp/lm021-schema/out/scene.glb",
+                "compression": "draco",
+            },
+        ),
+    ),
+    (
+        "asset.reimport missing glb_path",
+        req("asset.reimport", {}),
+    ),
+    (
+        "asset.reimport glb_path not an artifact",
+        req(
+            "asset.reimport",
+            {"glb_path": "/tmp/lm021-schema/out/scene.stl"},
+        ),
+    ),
+    (
+        "asset.reimport scene path (isolation: the payload never names a scene)",
+        req(
+            "asset.reimport",
+            {
+                "glb_path": "/tmp/lm021-schema/out/scene.glb",
+                "scene_path": SCENE,
+            },
+        ),
+    ),
 ]
 
 failures = 0
@@ -1153,6 +1281,113 @@ uv_validate_response = {
         "saved": False,
     },
 }
+asset_export_response = {
+    "protocol_version": 1,
+    "request_id": "req-12",
+    "status": "ok",
+    # LM-021 export result: container facts, unit facts, per-object
+    # pre-export evidence and warnings; saved is always false (export
+    # never writes the native scene, DESIGN.md 11.2).
+    "result": {
+        "operation": "asset.export",
+        "scene_path": SCENE,
+        "scene_loaded": True,
+        "format": "glb",
+        "target_path": "/tmp/lm021-schema/out/scene.glb",
+        "byte_size": 1948,
+        "sha256": "ab" * 32,
+        "gltf_version": "2.0",
+        "gltf_generator": "Khronos glTF Blender I/O v5.3.43",
+        "gltf_counts": {"meshes": 1, "materials": 1, "images": 1, "nodes": 1},
+        "scene_units": {
+            "system": "METRIC",
+            "scale_length": 1.0,
+            "length_unit": "METERS",
+        },
+        "objects": [
+            {
+                "object_id": "cube-1",
+                "name": "Cube",
+                "vertex_count": 24,
+                "face_count": 6,
+                "loop_count": 24,
+                "triangle_count": 12,
+                "dimensions_m": [2.0, 2.0, 2.0],
+                "uv_layers": ["UVMap"],
+                "modifier_count": 0,
+                "materials": [
+                    {
+                        "name": "painted-steel",
+                        "base_color": [1.0, 1.0, 1.0, 1.0],
+                        "roughness": 0.0,
+                        "metallic": 1.0,
+                        "images": [
+                            {
+                                "name": "albedo",
+                                "source_path": "/tmp/lm007-schema/textures/albedo.png",
+                                "colorspace": "sRGB",
+                                "width_px": 4,
+                                "height_px": 4,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+        "warnings": [],
+        "saved": False,
+    },
+}
+asset_reimport_response = {
+    "protocol_version": 1,
+    "request_id": "req-13",
+    "status": "ok",
+    # LM-021 re-import result: isolation evidence (cleared startup
+    # datablocks) plus per-object measurements; saved is always false.
+    "result": {
+        "operation": "asset.reimport",
+        "glb_path": "/tmp/lm021-schema/out/scene.glb",
+        "cleared_datablocks": {
+            "objects": 3,
+            "meshes": 1,
+            "materials": 2,
+            "images": 2,
+        },
+        "imported_object_count": 1,
+        "objects": [
+            {
+                "name": "Cube",
+                "vertex_count": 24,
+                "edge_count": 36,
+                "face_count": 12,
+                "loop_count": 36,
+                "triangle_count": 12,
+                "dimensions_m": [2.0, 2.0, 2.0],
+                "bounds_min_m": [-1.0, -1.0, -1.0],
+                "bounds_max_m": [1.0, 1.0, 1.0],
+                "uv_layers": ["UVMap"],
+                "materials": [
+                    {
+                        "name": "painted-steel",
+                        "base_color": [1.0, 1.0, 1.0, 1.0],
+                        "roughness": 0.0,
+                        "metallic": 1.0,
+                        "images": [
+                            {
+                                "name": "albedo",
+                                "colorspace": "sRGB",
+                                "width_px": 4,
+                                "height_px": 4,
+                                "packed": True,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+        "saved": False,
+    },
+}
 capability_gap_response = {
     "protocol_version": 1,
     "request_id": "req-6",
@@ -1179,6 +1414,8 @@ for label, response, should_pass in [
     ("material.assign ok response", material_response, True),
     ("mesh.uv_unwrap ok response", uv_unwrap_response, True),
     ("mesh.uv_validate ok response", uv_validate_response, True),
+    ("asset.export ok response", asset_export_response, True),
+    ("asset.reimport ok response", asset_reimport_response, True),
     ("error response", error_response, True),
     ("numerical_failure response", numerical_failure_response, True),
     ("capability_gap response", capability_gap_response, True),

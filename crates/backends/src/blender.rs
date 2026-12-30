@@ -42,8 +42,9 @@ pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
 /// operations it accepts, and reports unsupported ones as structured
 /// errors. `health` is LM-006; the mesh/scene operations are LM-007;
 /// `mesh.create_fixture` and `mesh.inspect` are LM-008; `material.assign`
-/// is LM-019; `mesh.uv_unwrap` and `mesh.uv_validate` are LM-020.
-pub const BRIDGE_OPERATIONS: [&str; 20] = [
+/// is LM-019; `mesh.uv_unwrap` and `mesh.uv_validate` are LM-020;
+/// `asset.export` and `asset.reimport` are LM-021.
+pub const BRIDGE_OPERATIONS: [&str; 22] = [
     "health",
     "scene.describe",
     "mesh.create_cylinder",
@@ -64,6 +65,8 @@ pub const BRIDGE_OPERATIONS: [&str; 20] = [
     "material.assign",
     "mesh.uv_unwrap",
     "mesh.uv_validate",
+    "asset.export",
+    "asset.reimport",
 ];
 
 /// The reviewed Python bridge, embedded at build time from
