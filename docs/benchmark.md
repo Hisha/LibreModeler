@@ -140,6 +140,17 @@ trial records completion, achieved dimensions, visual findings (guided arm),
 corrections, elapsed time and human interventions; the assembled report
 publishes failures and limitations alongside the results.
 
+Each trial's visual evidence is a synthetic 256×256 front render: a **fixed**
+dark boundary frame marks the expected extent, and the part is rendered in
+one of two states selected by the current scale — nominal (scale 1.0, part
+inside the frame) or oversized (scale 1.1, part visibly **crossing** the
+fixed frame) — with a tick ruler in the bottom-left margin providing a scale
+reference. The schematic carries no metric scale (the ruler marks equal
+reference intervals only); absolute dimensions are gated numerically, never
+visually. Three deterministic, CI-inclusive guards in the same file prove
+that the oversized render depicts part pixels outside the frame, the correct
+render does not, and the frame occupies identical pixels in both states.
+
 Run:
 
 ```sh
@@ -164,11 +175,16 @@ evidence logs live in `assignments/LM-018/evidence/` (git-ignored).
   `benchmark_real_geometry_report.json` published.
 - **Live evaluation** (endpoint configured, model `qwen4-35b-strata`):
   18/18 trials completed and passed across the 3-fixture family (9 baseline
-  + 9 guided), completion rate 1.000, 18 corrections, 0 interventions, 27
-  guided visual findings recorded as advisory; baseline arm made zero
-  endpoint calls, guided arm used 2 inferences per trial within the declared
-  budget. `benchmark_live_report.json` (0 failures, 3 limitations), 18
-  per-trial record JSONs and 6 synthetic render PNGs published.
+  + 9 guided), completion rate 1.000, 18 corrections, 0 interventions; the
+  baseline arm made zero endpoint calls and the guided arm used 2 inferences
+  per trial within the declared budget. `benchmark_live_report.json`
+  (0 failures, 3 limitations), 18 per-trial record JSONs and 6 synthetic
+  256×256 render PNGs published. The most recent run (post-close
+  render-fidelity follow-up: fixed expected-extent frame, 256 px, tick scale
+  reference) recorded 24 advisory guided findings; in every oversized round
+  the model explicitly described the part crossing the frame. The original
+  close-out run (64×64 renders, 27 findings, 367.7 s) is preserved under
+  `evidence/pre-render-fix/`.
 
 A missing live evaluation (no endpoint configured) remains **unverified**:
 the test skips with an explicit message and the assignment register records
@@ -178,10 +194,12 @@ the blocker; it is never counted as a pass.
 
 1. **The live tier drives the feedback loop over the family with a
    deterministic staged backend** standing in for the Blender build and
-   synthetic renders standing in for the aligned views. Real-geometry
-   reconstruction is evidenced by the real-Blender tier (native `.blend`
-   files + report); the live tier evidences the model-in-the-loop protocol,
-   not autonomous reconstruction.
+   synthetic renders standing in for the aligned views. The synthetic renders
+   are schematic stand-ins without a metric scale (the tick ruler marks equal
+   reference intervals only), so the visual channel evidences fit and shape,
+   not absolute dimensions. Real-geometry reconstruction is evidenced by the
+   real-Blender tier (native `.blend` files + report); the live tier
+   evidences the model-in-the-loop protocol, not autonomous reconstruction.
 2. **Findings are advisory**: promotion is decided by the numerical gate
    alone, so under comparable settings both arms share the same numerical
    trajectory and only the guided arm records live visual findings.

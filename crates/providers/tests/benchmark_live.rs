@@ -171,18 +171,57 @@ fn sha256_hex(bytes: &[u8]) -> String {
 // Synthetic renders of the stepped housing (front view stand-ins)
 // ---------------------------------------------------------------------------
 
-const SIZE: u32 = 64;
+/// Pixel edge of the synthetic render. Raised from 64 so the part, the
+/// boundary frame and the tick scale reference are unambiguous at the
+/// model's input resolution.
+const SIZE: u32 = 256;
+
+/// The render's design space: all geometry is authored in these coordinates
+/// and mapped to pixels by [`px`].
+const DESIGN: f64 = 64.0;
+
+/// Pixels per design unit.
+const PX_PER_UNIT: f64 = SIZE as f64 / DESIGN;
+
 const BG: [u8; 3] = [245, 245, 245];
 const FRAME: [u8; 3] = [60, 60, 60];
 const BODY: [u8; 3] = [158, 158, 158];
 const STEP: [u8; 3] = [96, 96, 96];
 const HOLE: [u8; 3] = [255, 255, 255];
 
-/// Transforms one pixel coordinate by `scale` about the frame centre (32),
-/// clamped into the raster.
-fn transform(value: u32, scale: f64) -> u32 {
-    let scaled = 32.0 + (value as f64 - 32.0) * scale;
-    scaled.round().clamp(0.0, (SIZE - 1) as f64) as u32
+/// Design coordinates of the fixed reference frame (the expected-extent
+/// boundary). The frame is **never scaled**: a part scaled beyond 1.0
+/// visibly crosses it, so the render depicts the question the inspection
+/// task asks. (A frame scaled with the part could never show a crossing —
+/// the defect this replaced.)
+const FRAME_RECTS: [[f64; 4]; 4] = [
+    [8.0, 8.0, 56.0, 9.0],   // top
+    [8.0, 55.0, 56.0, 56.0], // bottom
+    [8.0, 8.0, 9.0, 56.0],   // left
+    [55.0, 8.0, 56.0, 56.0], // right
+];
+
+/// Design coordinates and colors of the part: main block, top step, the
+/// through-opening stand-in and the mounting-hole pattern. Scaled about the
+/// design centre by [`render_housing`].
+const PART_RECTS: [([f64; 4], [u8; 3]); 7] = [
+    ([10.0, 12.0, 54.0, 54.0], BODY), // main block
+    ([38.0, 10.0, 54.0, 24.0], STEP), // top step
+    ([18.0, 30.0, 26.0, 38.0], HOLE), // through-opening stand-in
+    ([14.0, 44.0, 18.0, 48.0], HOLE), // mounting hole
+    ([24.0, 44.0, 28.0, 48.0], HOLE), // mounting hole
+    ([34.0, 44.0, 38.0, 48.0], HOLE), // mounting hole
+    ([44.0, 44.0, 48.0, 48.0], HOLE), // mounting hole
+];
+
+/// Maps a design-space coordinate to a pixel coordinate.
+fn px(value: f64) -> u32 {
+    (value * PX_PER_UNIT).round().clamp(0.0, SIZE as f64 - 1.0) as u32
+}
+
+/// Scales one design-space coordinate about the design centre (32).
+fn scale_about_centre(value: f64, scale: f64) -> f64 {
+    DESIGN / 2.0 + (value - DESIGN / 2.0) * scale
 }
 
 fn fill_rect(rgb: &mut [u8], color: [u8; 3], x0: u32, y0: u32, x1: u32, y1: u32) {
@@ -196,34 +235,45 @@ fn fill_rect(rgb: &mut [u8], color: [u8; 3], x0: u32, y0: u32, x1: u32, y1: u32)
     }
 }
 
-/// Renders the synthetic stepped housing: a dark boundary frame marks the
-/// expected extent (fixed); the part (main block + step + opening + mounting
-/// holes) is drawn scaled by `scale`. At `scale = 1.0` the part fits inside
-/// the frame; at `scale > 1.0` it visibly crosses it.
+/// Renders the synthetic stepped housing: the dark boundary frame marks the
+/// expected extent and is **fixed**; the part (main block + step + opening +
+/// mounting holes) is drawn scaled by `scale` about the design centre. At
+/// `scale = 1.0` the part fits inside the frame with a margin; at
+/// `scale > 1.0` the part visibly crosses the frame. A tick ruler in the
+/// bottom-left margin provides a fixed scale reference. The part is drawn
+/// first so the fixed frame stays visible where the part crosses it.
 fn render_housing(scale: f64) -> Vec<u8> {
     let mut rgb = vec![0u8; SIZE as usize * SIZE as usize * 3];
-    for pixel in rgb.as_chunks_mut::<3>().0 {
-        pixel.copy_from_slice(&BG);
+    fill_rect(&mut rgb, BG, 0, 0, SIZE, SIZE);
+
+    // The part, scaled about the design centre.
+    for ([x0, y0, x1, y1], color) in PART_RECTS {
+        let (x0, x1) = (scale_about_centre(x0, scale), scale_about_centre(x1, scale));
+        let (y0, y1) = (scale_about_centre(y0, scale), scale_about_centre(y1, scale));
+        fill_rect(&mut rgb, color, px(x0), px(y0), px(x1), px(y1));
     }
-    let rects: [([u8; 3], u32, u32, u32, u32); 11] = [
-        // Expected-extent boundary frame (fixed reference).
-        (FRAME, 8, 8, 56, 9),
-        (FRAME, 8, 55, 56, 56),
-        (FRAME, 8, 8, 9, 56),
-        (FRAME, 55, 8, 56, 56),
-        // Stepped housing (scales with the action's `size_m`).
-        (BODY, 10, 12, 54, 54),
-        (STEP, 38, 10, 54, 24),
-        (HOLE, 18, 30, 26, 38),
-        (HOLE, 14, 44, 18, 48),
-        (HOLE, 24, 44, 28, 48),
-        (HOLE, 34, 44, 38, 48),
-        (HOLE, 44, 44, 48, 48),
-    ];
-    for (color, x0, y0, x1, y1) in rects {
-        let (x0, x1) = (transform(x0, scale), transform(x1, scale));
-        let (y0, y1) = (transform(y0, scale), transform(y1, scale));
-        fill_rect(&mut rgb, color, x0, y0, x1, y1);
+
+    // The fixed reference frame (design coordinates, never scaled).
+    for [x0, y0, x1, y1] in FRAME_RECTS {
+        fill_rect(&mut rgb, FRAME, px(x0), px(y0), px(x1), px(y1));
+    }
+
+    // Tick scale reference: a horizontal ruler in the bottom-left margin
+    // (below the frame), one design unit per tick and a taller tick every
+    // fifth unit, so the model has a fixed scale reference instead of
+    // judging relative position alone. The schematic carries no metric
+    // scale — absolute dimensions are gated numerically, not visually.
+    fill_rect(&mut rgb, FRAME, px(8.0), px(59.0), px(32.0), px(60.0));
+    for tick in 8..=32 {
+        let top = if tick % 5 == 0 { 57.0 } else { 58.0 };
+        fill_rect(
+            &mut rgb,
+            FRAME,
+            px(tick as f64),
+            px(top),
+            px(tick as f64 + 1.0),
+            px(59.0),
+        );
     }
     rgb
 }
@@ -232,11 +282,100 @@ fn render_housing(scale: f64) -> Vec<u8> {
 /// whether the part fits inside the expected-extent frame. Findings are
 /// advisory; the numerical gate decides promotion (DESIGN.md 10.2).
 const INSPECTION_TASK: &str = "The image is an orthographic front render of a stepped housing \
-part inside a dark boundary frame that marks the expected extent of the part. Check whether \
-the part fits completely inside the boundary frame and whether it looks like a stepped housing \
-(a main block with a smaller step on top, one through-opening and a pattern of mounting holes). \
-Report a discrepancy if the part crosses or exceeds the boundary frame or if the shape is \
-inconsistent; otherwise state that the part fits inside the frame.";
+part inside a dark boundary frame that marks the expected extent of the part. The tick ruler in \
+the bottom-left corner is a fixed scale reference: its ticks mark equal reference intervals. \
+Check whether the part fits completely inside the boundary frame and whether it looks like a \
+stepped housing (a main block with a smaller step on top, one through-opening and a pattern of \
+mounting holes). Report a discrepancy if the part crosses or exceeds the boundary frame or if \
+the shape is inconsistent; otherwise state that the part fits inside the frame.";
+
+// ---------------------------------------------------------------------------
+// Deterministic render regression guards (run in CI; no endpoint)
+// ---------------------------------------------------------------------------
+
+/// Returns the color of one pixel.
+fn pixel(rgb: &[u8], x: u32, y: u32) -> [u8; 3] {
+    let index = (y * SIZE + x) as usize * 3;
+    [rgb[index], rgb[index + 1], rgb[index + 2]]
+}
+
+/// The fixed frame's inclusive pixel bounding box. The frame is never
+/// scaled, so both render states share it: design 8..56 maps to pixels
+/// 32..=223.
+fn frame_bounds() -> (u32, u32) {
+    (px(8.0), px(56.0) - 1)
+}
+
+/// Counts pixels outside the frame's bounding box that carry a part color
+/// (body / step / hole). The ruler is frame-colored, so it never counts.
+fn part_pixels_outside_frame(rgb: &[u8]) -> usize {
+    let (frame_min, frame_max) = frame_bounds();
+    let mut count = 0;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let inside = x >= frame_min && x <= frame_max && y >= frame_min && y <= frame_max;
+            if inside {
+                continue;
+            }
+            let color = pixel(rgb, x, y);
+            if color == BODY || color == STEP || color == HOLE {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// The oversized render must depict the part crossing the fixed frame: part
+/// pixels must appear outside the frame's bounding box, with the body
+/// crossing the left and bottom bars and the step the top bar. The old
+/// render scaled the frame with the part, so a crossing could never be
+/// drawn; this guard makes that regression impossible to reintroduce
+/// silently.
+#[test]
+fn oversized_render_depicts_part_crossing_frame() {
+    let oversized = render_housing(1.1);
+    assert!(
+        part_pixels_outside_frame(&oversized) > 0,
+        "the oversized render must show part pixels outside the fixed frame"
+    );
+    // Body left of the left bar (part spans design 7.8.. at scale 1.1).
+    assert_eq!(pixel(&oversized, px(7.8), 128), BODY);
+    // Step above the top bar.
+    assert_eq!(pixel(&oversized, 160, px(7.8)), STEP);
+    // Body below the bottom bar (fill is exclusive of `px(56.2)` = 225).
+    assert_eq!(pixel(&oversized, 128, px(56.2) - 1), BODY);
+}
+
+/// The correct render must keep the part wholly inside the fixed frame: no
+/// part pixels outside the frame's bounding box.
+#[test]
+fn correct_render_keeps_part_inside_frame() {
+    let correct = render_housing(1.0);
+    assert_eq!(
+        part_pixels_outside_frame(&correct),
+        0,
+        "the correct render must not show part pixels outside the frame"
+    );
+}
+
+/// The frame is fixed in every render state: its bars carry frame color at
+/// the same pixels whether the part is correct or oversized.
+#[test]
+fn frame_is_fixed_in_both_render_states() {
+    let correct = render_housing(1.0);
+    let oversized = render_housing(1.1);
+    for (name, rgb) in [("correct", &correct), ("oversized", &oversized)] {
+        let (frame_min, frame_max) = frame_bounds();
+        let mid = (frame_min + frame_max) / 2;
+        // Top, bottom, left and right bar midpoints.
+        assert_eq!(pixel(rgb, mid, frame_min), FRAME, "{name}: top bar");
+        assert_eq!(pixel(rgb, mid, frame_max), FRAME, "{name}: bottom bar");
+        assert_eq!(pixel(rgb, frame_min, mid), FRAME, "{name}: left bar");
+        assert_eq!(pixel(rgb, frame_max, mid), FRAME, "{name}: right bar");
+    }
+    assert_ne!(correct, oversized, "the two render states must differ");
+}
 
 // ---------------------------------------------------------------------------
 // Deterministic staged backend (stands in for the real Blender build)
