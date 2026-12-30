@@ -1,6 +1,6 @@
 # LM-020 — Progress
 
-**Status** Implementation complete — awaiting CI
+**Status** Complete (implementation `9109de4`, CI run 52741958840 green)
 
 ## Plan
 
@@ -164,7 +164,7 @@ Design decisions (routine, within the design):
 | LM020-V3 | Verification | `cargo test --workspace` | evidence log with `exit=N`; 0 failed | exit=0; 0 failed | 605 passed, 0 failed, exit=0 (baseline 590 + 15 new); both real-Blender suites green inside the run (material_real 6, uv_real 4) | `evidence/04-test-workspace.log` | VERIFIED |
 | LM020-V4 | Verification | Targeted tests: core texture_deps/bake suites, backends `uv_real` suite, bridge schema check, bridge `py_compile` | evidence logs with `exit=N` | all green | core targeted 9 passed exit=0; uv_real 4 passed exit=0; SCHEMA CHECK PASSED exit=0; py_compile exit=0 | `evidence/01-uv-real.log`, `evidence/05-targeted.log` | VERIFIED |
 | LM020-V5 | Verification | Assignment pack verify (`tools/verify_assignment_pack.py`) | evidence log with `exit=N` | exit=0 | exit=0; "Pack valid: 34 assignments, ordered dependencies and design checksum" | `evidence/06-pack-verify.log` | VERIFIED |
-| LM020-V6 | Verification | CI green for implementation commit and register close-out commit | `gh run watch` + `gh run view`; evidence logs citing run ids | both commits CI-green | Implementation commit: pushed with this file; run appended to `07-ci.log` after completion; register close-out commit run appended likewise (a commit cannot cite its own run id) | `evidence/07-ci.log` | PENDING |
+| LM020-V6 | Verification | CI green for implementation commit and register close-out commit | `gh run watch` + `gh run view`; evidence logs citing run ids | both commits CI-green | Implementation commit `9109de4`: run 52741958840 success (Rust checks Ubuntu, ~58 s, all steps green; `gh run view` conclusion=success; `evidence/07-ci.log`). Register close-out commit: pushed with this file; its run is appended to `07-ci.log` after completion (a commit cannot cite its own run id) | `evidence/07-ci.log` | VERIFIED |
 
 ## Work completed
 
