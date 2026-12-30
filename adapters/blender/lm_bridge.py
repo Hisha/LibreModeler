@@ -37,7 +37,7 @@ or, on failure::
     {"protocol_version": 1, "request_id": "<id>", "status": "error",
      "error": {"category": "invalid_input", "detail": "..."}}
 
-Operations (LM-007, LM-008, LM-009, LM-016; DESIGN.md 6.3, 7.2). Every scene operation takes a
+Operations (LM-007, LM-008, LM-009, LM-016, LM-019; DESIGN.md 6.3, 7.2, 9.1). Every scene operation takes a
 ``scene_path`` payload field: an absolute path to the staged native
 ``.blend`` file. The job loads that file when it exists and otherwise
 starts from a cleared (empty) scene; a successful mutation is saved back
@@ -80,6 +80,7 @@ SUPPORTED_OPERATIONS = (
     "mesh.array",
     "object.apply_modifiers",
     "view.render",
+    "material.assign",
 )
 # Deterministic test-fixture generators (LM-008 acceptance criteria:
 # "known closed, open and invalid mesh fixtures"). The closed fixture is
@@ -126,6 +127,17 @@ MAX_DETAIL_LEN = 2000
 # again here because the bridge is the operation authority).
 MAX_ID_LEN = 128
 OBJECT_ID_PROPERTY = "lm_object_id"
+# Stable id property on material datablocks (LM-019): the bridge tracks
+# materials by this custom property, exactly like objects use
+# ``lm_object_id``. Reassigning the same material id updates the existing
+# datablock, so material revisions evolve in place inside the native file.
+MATERIAL_ID_PROPERTY = "lm_material_id"
+# Maps the intent wire color-space tokens (core ``ColorSpace::wire``) to
+# Blender image color-space names (probe-verified on Blender 5.3.0: both
+# 'sRGB' and 'Non-Color' are available). The intent layer requires an
+# explicit color space per image; this table realizes it verbatim — no
+# implicit default exists on either side.
+COLOR_SPACES = {"srgb": "sRGB", "non_color": "Non-Color"}
 
 
 class InvalidInputError(ValueError):
@@ -1515,6 +1527,273 @@ def handle_object_apply_modifiers(payload):
     }
 
 
+def require_material_intent(payload):
+    """Validates the ``intent`` field of a ``material.assign`` payload.
+
+    Returns the intent as a normalized dict with keys ``base_color``
+    (four floats in [0, 1]), ``roughness``, ``metallic`` (each in [0, 1])
+    and ``base_color_image`` / ``roughness_image`` / ``normal_image``
+    (each ``None`` or ``{"path", "color_space", "sha256?"}``).
+
+    Image ``path`` values are absolute: the launcher resolves the
+    project-relative core references against the project root (with
+    lexical, canonical-containment and checksum checks) before spawning
+    the job, so this layer only re-checks that what arrived is an
+    existing file — defense in depth, never the primary safety check.
+
+    # Errors
+
+    `InvalidInputError` for a missing/unknown/invalid field, out-of-range
+    or non-finite numbers, or an image reference that is not a dict,
+    lacks an explicit color space, or points at a file that does not
+    exist (every missing file is reported together, not just the first).
+    """
+    intent = payload.get("intent")
+    if not isinstance(intent, dict):
+        raise InvalidInputError("intent must be a JSON object")
+    reject_unknown_keys(
+        intent,
+        (
+            "base_color",
+            "roughness",
+            "metallic",
+            "base_color_image",
+            "roughness_image",
+            "normal_image",
+        ),
+    )
+
+    base_color_raw = intent.get("base_color")
+    if not isinstance(base_color_raw, list) or len(base_color_raw) != 4:
+        raise InvalidInputError("base_color must be a list of 4 numbers in [0, 1]")
+    base_color = []
+    for index, item in enumerate(base_color_raw):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise InvalidInputError("base_color[%d] must be a number" % index)
+        item = float(item)
+        if not math.isfinite(item):
+            raise InvalidInputError("base_color[%d] must be a finite number" % index)
+        if not 0.0 <= item <= 1.0:
+            raise InvalidInputError(
+                "base_color[%d] must be within [0, 1], got %r" % (index, item)
+            )
+        base_color.append(item)
+
+    scalars = {}
+    for key in ("roughness", "metallic"):
+        value = intent.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise InvalidInputError("%s must be a number" % key)
+        value = float(value)
+        if not math.isfinite(value):
+            raise InvalidInputError("%s must be a finite number" % key)
+        if not 0.0 <= value <= 1.0:
+            raise InvalidInputError("%s must be within [0, 1], got %r" % (key, value))
+        scalars[key] = value
+
+    normalized = {}
+    missing = []
+    for key, role in (
+        ("base_color_image", "base_color"),
+        ("roughness_image", "roughness"),
+        ("normal_image", "normal"),
+    ):
+        reference = intent.get(key)
+        if reference is None:
+            normalized[key] = None
+            continue
+        if not isinstance(reference, dict):
+            raise InvalidInputError("%s must be a JSON object or null" % key)
+        reject_unknown_keys(reference, ("path", "color_space", "sha256"))
+        path = require_str(reference, "path")
+        if not os.path.isabs(path):
+            raise InvalidInputError(
+                "%s.path must be an absolute path resolved by the launcher, got %r"
+                % (key, path)
+            )
+        color_space = reference.get("color_space")
+        if color_space not in COLOR_SPACES:
+            raise InvalidInputError(
+                "%s.color_space must be one of %s, got %r (it is explicit: no "
+                "default exists)" % (key, ", ".join(sorted(COLOR_SPACES)), color_space)
+            )
+        checksum = reference.get("sha256")
+        if checksum is not None:
+            if not isinstance(checksum, str) or len(checksum) != 64 or any(
+                c not in "0123456789abcdef" for c in checksum
+            ):
+                raise InvalidInputError(
+                    "%s.sha256 must be 64 lowercase hex characters" % key
+                )
+        if not os.path.isfile(path):
+            missing.append("%s: '%s'" % (role, path))
+        normalized[key] = {
+            "role": role,
+            "path": path,
+            "color_space": COLOR_SPACES[color_space],
+            "sha256": checksum,
+        }
+    if missing:
+        raise InvalidInputError(
+            "image file(s) not found: %s" % "; ".join(missing)
+        )
+    normalized["base_color"] = base_color
+    normalized["roughness"] = scalars["roughness"]
+    normalized["metallic"] = scalars["metallic"]
+    return normalized
+
+
+def handle_material_assign(payload):
+    """Assigns a material intent to a tracked mesh object (LM-019).
+
+    Realizes the portable core intent (DESIGN.md 9.1) as a Blender
+    material: a freshly built Principled BSDF graph carrying the base
+    color, roughness and metallic constants, plus image textures with
+    their explicit color spaces (``sRGB`` / ``Non-Color``). Materials are
+    tracked by the ``lm_material_id`` custom property, so reassigning the
+    same material id updates the existing datablock in place — material
+    revisions evolve without geometry revisions.
+
+    Gaps are recorded, not hidden: base-color alpha below 1 is reported
+    as an unsupported feature (the material stays opaque; blend settings
+    are not changed), and a mesh without a UV map is reported too
+    (image textures are still linked, but cannot be sampled).
+
+    The scene file is saved only after every validation and every scene
+    mutation succeeded; a rejected request never touches it.
+    """
+    require_payload(payload)
+    reject_unknown_keys(payload, ("scene_path", "object_id", "material_id", "intent"))
+    scene_path = require_scene_path(payload)
+    object_id = require_object_id(payload, "object_id")
+    material_id = require_object_id(payload, "material_id")
+    intent = require_material_intent(payload)
+
+    scene_loaded = load_scene(scene_path)
+    obj = require_object(payload, "object_id")
+    if obj.type != "MESH":
+        raise InvalidInputError(
+            "material.assign requires a mesh object, '%s' is %s" % (object_id, obj.type)
+        )
+
+    import bpy
+
+    # Find or create the material datablock for this stable id.
+    material = None
+    for candidate in bpy.data.materials:
+        if candidate.get(MATERIAL_ID_PROPERTY) == material_id:
+            material = candidate
+            break
+    if material is None:
+        material = bpy.data.materials.new(name=material_id)
+        material[MATERIAL_ID_PROPERTY] = material_id
+
+    # Build the shader graph deterministically: clear whatever the
+    # datablock carried (a fresh datablock's default Principled graph)
+    # and realize the intent from scratch, so reassignments never leave
+    # stale nodes behind.
+    tree = material.node_tree
+    nodes = tree.nodes
+    links = tree.links
+    nodes.clear()
+    output = nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+
+    base_color = intent["base_color"]
+    bsdf.inputs["Base Color"].default_value = (
+        base_color[0],
+        base_color[1],
+        base_color[2],
+        1.0,
+    )
+    bsdf.inputs["Roughness"].default_value = intent["roughness"]
+    bsdf.inputs["Metallic"].default_value = intent["metallic"]
+
+    unsupported_features = []
+    if base_color[3] < 1.0:
+        # Transparency is out of LM-019 scope: the core intent records
+        # the requested alpha, and this layer reports the gap instead of
+        # changing the render blend settings (core/material.rs note).
+        unsupported_features.append(
+            "base color alpha %.6f below 1: transparency not realized "
+            "(material realized opaque)" % base_color[3]
+        )
+
+    # Replace this material's images from any previous assignment: the
+    # node tree was just cleared, so the old tagged datablocks have no
+    # users left (shared ones are kept) and repeated assignments do not
+    # accumulate orphans in the saved file.
+    for image in list(bpy.data.images):
+        if image.get(MATERIAL_ID_PROPERTY) == material_id and image.users == 0:
+            bpy.data.images.remove(image)
+
+    image_records = []
+    for key in ("base_color_image", "roughness_image", "normal_image"):
+        reference = intent[key]
+        if reference is None:
+            continue
+        try:
+            image = bpy.data.images.load(reference["path"], check_existing=False)
+        except Exception as err:
+            raise InvalidInputError(
+                "image '%s' could not be loaded: %s" % (reference["path"], err)
+            ) from err
+        image[MATERIAL_ID_PROPERTY] = material_id
+        image.colorspace_settings.name = reference["color_space"]
+        texture = nodes.new("ShaderNodeTexImage")
+        texture.image = image
+        if reference["role"] == "normal":
+            # Tangent-space normal maps go through a Normal Map node.
+            normal = nodes.new("ShaderNodeNormalMap")
+            links.new(texture.outputs["Color"], normal.inputs["Color"])
+            links.new(normal.outputs["Normal"], bsdf.inputs["Normal"])
+        elif reference["role"] == "base_color":
+            links.new(texture.outputs["Color"], bsdf.inputs["Base Color"])
+        else:
+            links.new(texture.outputs["Color"], bsdf.inputs["Roughness"])
+        width, height = image.size
+        image_records.append(
+            {
+                "role": reference["role"],
+                "path": reference["path"],
+                "color_space": reference["color_space"],
+                "width_px": int(width),
+                "height_px": int(height),
+            }
+        )
+
+    has_uv_map = len(obj.data.uv_layers) > 0
+    if image_records and not has_uv_map:
+        unsupported_features.append(
+            "image textures require UV coordinates; object '%s' has no UV map "
+            "(textures linked but not sampleable)" % object_id
+        )
+
+    # Attach the material to the object's slots (idempotent: a reassign
+    # finds the datablock already present and adds no duplicate).
+    already_assigned = False
+    for slot_material in obj.data.materials:
+        if slot_material is material:
+            already_assigned = True
+    if not already_assigned:
+        obj.data.materials.append(material)
+
+    save_scene(scene_path)
+    return {
+        "operation": "material.assign",
+        "scene_path": scene_path,
+        "scene_loaded": scene_loaded,
+        "object_id": object_id,
+        "material_id": material_id,
+        "material_name": material.name,
+        "has_uv_map": bool(has_uv_map),
+        "images": image_records,
+        "unsupported_features": unsupported_features,
+        "saved": True,
+    }
+
+
 def dispatch(operation, payload):
     if operation == "health":
         if payload is not None and not isinstance(payload, dict):
@@ -1548,6 +1827,8 @@ def dispatch(operation, payload):
         return handle_object_apply_modifiers(payload)
     if operation == "view.render":
         return handle_view_render(payload)
+    if operation == "material.assign":
+        return handle_material_assign(payload)
     # Unreachable: main() validates the operation against SUPPORTED_OPERATIONS.
     raise ValueError("unreachable operation %r" % (operation,))
 

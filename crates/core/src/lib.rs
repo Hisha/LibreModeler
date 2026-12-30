@@ -86,6 +86,7 @@ pub mod evidence;
 pub mod feedback;
 pub mod id;
 pub mod interpret;
+pub mod material;
 pub mod operations;
 pub mod plan;
 pub mod provider;
@@ -112,8 +113,8 @@ pub use contracts::{CONTRACT_VERSION, check_contract_version};
 pub use error::{ContractError, ErrorCategory};
 pub use evidence::{EvidenceKind, EvidenceRef};
 pub use id::{
-    ActionId, ArtifactId, AssumptionId, ConstraintId, ImageId, MAX_ID_LEN, ObjectId, PlanId,
-    PlanStepId, ProjectId, ReferenceId, RevisionId, RunId,
+    ActionId, ArtifactId, AssumptionId, ConstraintId, ImageId, MAX_ID_LEN, MaterialId,
+    MaterialRevisionId, ObjectId, PlanId, PlanStepId, ProjectId, ReferenceId, RevisionId, RunId,
 };
 pub use interpret::{
     ClaimSource, ComparisonVerdict, DimensionClaim, InterpretError, InterpretationConflict,
@@ -122,6 +123,11 @@ pub use interpret::{
     SilhouetteComparisonRequest, SilhouetteFrame, SilhouetteInconclusiveReason,
     SilhouetteMeasurements, SilhouetteSource, compare_silhouettes, import_raster_reference,
     interpret_references,
+};
+pub use material::{
+    ColorSpace, ImageDependencyIssue, ImageDependencyReport, ImageRole, MaterialAssignment,
+    MaterialIntent, MaterialRevisionRecord, ResolvedImage, TextureReference, resolve_intent_images,
+    resolve_texture_reference,
 };
 pub use operations::{
     Measurement, OperationName, OperationRequest, OperationResult, OperationStatus,

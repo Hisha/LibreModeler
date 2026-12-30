@@ -108,6 +108,20 @@ typed_id! {
 }
 
 typed_id! {
+    /// Identifies a material: a surface treatment whose intent is tracked
+    /// separately from backend shader graphs (LM-019; DESIGN.md 9.1).
+    MaterialId,
+    "material"
+}
+
+typed_id! {
+    /// Identifies a single material revision (LM-019; DESIGN.md 9.1: base
+    /// geometry and material revisions stay independently traceable).
+    MaterialRevisionId,
+    "material-revision"
+}
+
+typed_id! {
     /// Identifies a reference to external content.
     ReferenceId,
     "reference"
@@ -194,6 +208,11 @@ mod tests {
         assert_invalid(ActionId::new("").unwrap_err(), "action");
         assert_invalid(ArtifactId::new("").unwrap_err(), "artifact");
         assert_invalid(ImageId::new("").unwrap_err(), "image");
+        assert_invalid(MaterialId::new("").unwrap_err(), "material");
+        assert_invalid(
+            MaterialRevisionId::new("").unwrap_err(),
+            "material-revision",
+        );
     }
 
     #[test]

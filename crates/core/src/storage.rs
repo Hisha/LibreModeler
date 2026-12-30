@@ -36,7 +36,8 @@ use sha2::{Digest, Sha256};
 use crate::contracts::CONTRACT_VERSION;
 use crate::error::{ContractError, ErrorCategory};
 use crate::feedback::FeedbackRecord;
-use crate::id::{PlanId, ProjectId, ReferenceId, RunId};
+use crate::id::{MaterialId, MaterialRevisionId, PlanId, ProjectId, ReferenceId, RunId};
+use crate::material::MaterialRevisionRecord;
 use crate::plan::{Plan, PlanSummary};
 use crate::records::{ProjectManifest, Reference, Revision, RunRecord};
 use crate::run::{ActionJournal, RunEvent, RunStateRecord};
@@ -88,6 +89,17 @@ pub const FEEDBACK_RECORD_FILE: &str = "record.json";
 pub const REFERENCES_DIR: &str = "references";
 /// Name of the persisted reference record inside a reference directory.
 pub const REFERENCE_RECORD_FILE: &str = "record.json";
+/// Directory holding one subdirectory per material with its material
+/// revision records
+/// (`materials/<material_id>/revisions/<revision_id>.json`; LM-019,
+/// DESIGN.md 9.1: base geometry and material revisions stay
+/// independently traceable). Created lazily on the first material
+/// revision save; deliberately not part of [`LAYOUT_DIRS`] so existing
+/// project layouts stay valid (the plans/feedback precedent).
+pub const MATERIALS_DIR: &str = "materials";
+/// Directory holding one file per material revision inside a material
+/// directory.
+pub const MATERIAL_REVISIONS_DIR: &str = "revisions";
 /// Layout directories created by [`ProjectStore::init`] (DESIGN.md 11.1).
 pub const LAYOUT_DIRS: [&str; 5] = [
     REFERENCES_DIR,
@@ -1218,6 +1230,183 @@ impl ProjectStore {
             references.push(reference);
         }
         Ok(references)
+    }
+
+    /// Resolves the revisions directory of material `material_id` inside
+    /// `materials/`, applying the same path-security rules as the plan
+    /// directories (material ids are token-checked ids and may contain
+    /// characters like `/` or `..`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::PathEscape`] when the material id is not
+    /// safe as a file name.
+    fn material_revisions_dir(&self, material_id: &MaterialId) -> Result<PathBuf, StorageError> {
+        check_file_stem("material", material_id.as_str())?;
+        Ok(self
+            .root
+            .join(MATERIALS_DIR)
+            .join(material_id.as_str())
+            .join(MATERIAL_REVISIONS_DIR))
+    }
+
+    /// Atomically saves a material revision record to
+    /// `materials/<material_id>/revisions/<revision_id>.json`
+    /// (LM-019; DESIGN.md 9.1: material revisions are traceable
+    /// independently of base geometry).
+    ///
+    /// The record must belong to this project and must validate (contract
+    /// version, lineage, intent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidContract`] for invalid or foreign
+    /// records, [`StorageError::PathEscape`] for unsafe material ids and
+    /// [`StorageError::Io`] on write failures.
+    pub fn save_material_revision(
+        &self,
+        record: &MaterialRevisionRecord,
+    ) -> Result<(), StorageError> {
+        record
+            .validate()
+            .map_err(|err| StorageError::InvalidContract {
+                detail: err.to_string(),
+            })?;
+        if record.project_id != self.manifest.project_id {
+            return Err(StorageError::InvalidContract {
+                detail: "material revision does not belong to this project".to_owned(),
+            });
+        }
+        let dir = self.material_revisions_dir(&record.material_id)?;
+        check_file_stem("material revision", record.revision_id.as_str())?;
+        let path = dir.join(format!("{}.json", record.revision_id.as_str()));
+        let bytes = serde_json::to_vec_pretty(record).map_err(|err| StorageError::Io {
+            path: path.clone(),
+            detail: err.to_string(),
+        })?;
+        atomic_write(&path, &bytes)
+    }
+
+    /// Reads one material revision record from
+    /// `materials/<material_id>/revisions/<revision_id>.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] when the revision is missing,
+    /// [`StorageError::CorruptManifest`] for unreadable, future-version,
+    /// un-migratable, misnamed or foreign documents,
+    /// [`StorageError::PathEscape`] for unsafe ids and
+    /// [`StorageError::Io`] on read failures.
+    pub fn load_material_revision(
+        &self,
+        material_id: &MaterialId,
+        revision_id: &MaterialRevisionId,
+    ) -> Result<MaterialRevisionRecord, StorageError> {
+        let dir = self.material_revisions_dir(material_id)?;
+        check_file_stem("material revision", revision_id.as_str())?;
+        let path = dir.join(format!("{}.json", revision_id.as_str()));
+        let bytes = fs::read(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => StorageError::NotFound { path: path.clone() },
+            _ => io_error(&path, err),
+        })?;
+        let record: MaterialRevisionRecord = parse_with_migration(&path, &bytes)?;
+        record
+            .validate()
+            .map_err(|err| StorageError::InvalidContract {
+                detail: err.to_string(),
+            })?;
+        if record.material_id != *material_id {
+            let detail = format!(
+                "file content names material '{}' but the file was requested for material '{}'",
+                record.material_id, material_id
+            );
+            return Err(StorageError::CorruptManifest { path, detail });
+        }
+        if record.revision_id != *revision_id {
+            let detail = format!(
+                "file content names revision '{}' but '{}' was requested",
+                record.revision_id, revision_id
+            );
+            return Err(StorageError::CorruptManifest { path, detail });
+        }
+        if record.project_id != self.manifest.project_id {
+            return Err(StorageError::CorruptManifest {
+                path,
+                detail: "material revision belongs to a different project".to_owned(),
+            });
+        }
+        Ok(record)
+    }
+
+    /// Lists every material revision of `material_id`, sorted by revision
+    /// id (file name order).
+    ///
+    /// Only `*.json` files directly under the material's revisions
+    /// directory are read; other content is user-placed and skipped.
+    /// Corrupt, misnamed or foreign records fail closed, mirroring
+    /// [`Self::references`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::CorruptManifest`] for unreadable,
+    /// future-version, un-migratable, misnamed or foreign revision
+    /// documents, [`StorageError::PathEscape`] for unsafe ids and
+    /// [`StorageError::Io`] on read failures.
+    pub fn material_revisions(
+        &self,
+        material_id: &MaterialId,
+    ) -> Result<Vec<MaterialRevisionRecord>, StorageError> {
+        let dir = self.material_revisions_dir(material_id)?;
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|err| io_error(&dir, err))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        entries.sort();
+        let mut revisions = Vec::new();
+        for path in entries {
+            if !path.is_file() {
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|err| io_error(&path, err))?;
+            let record: MaterialRevisionRecord = parse_with_migration(&path, &bytes)?;
+            record
+                .validate()
+                .map_err(|err| StorageError::InvalidContract {
+                    detail: err.to_string(),
+                })?;
+            if record.material_id != *material_id {
+                let detail = format!(
+                    "file content names material '{}' but the file is in material '{}'",
+                    record.material_id, material_id
+                );
+                return Err(StorageError::CorruptManifest { path, detail });
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if stem != record.revision_id.as_str() {
+                let detail = format!(
+                    "file name '{stem}' does not match revision id '{}'",
+                    record.revision_id
+                );
+                return Err(StorageError::CorruptManifest { path, detail });
+            }
+            if record.project_id != self.manifest.project_id {
+                return Err(StorageError::CorruptManifest {
+                    path,
+                    detail: "material revision belongs to a different project".to_owned(),
+                });
+            }
+            revisions.push(record);
+        }
+        Ok(revisions)
     }
 
     /// Appends events to the append-only log `runs/<run_id>/events.jsonl`.

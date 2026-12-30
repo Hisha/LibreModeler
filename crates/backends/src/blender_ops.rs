@@ -37,7 +37,10 @@ use libremodeler_core::RenderView;
 use libremodeler_core::checks::{
     CheckReport, GeometryMeasurements, PromotionDecision, decide_promotion,
 };
-use libremodeler_core::id::ObjectId;
+use libremodeler_core::id::{MaterialId, ObjectId};
+use libremodeler_core::material::{
+    ImageDependencyReport, MaterialIntent, TextureReference, resolve_intent_images,
+};
 use libremodeler_core::storage::{StorageError, hash_file, sha256_hex};
 use libremodeler_core::units::{Transform, Vector3};
 use serde::de::DeserializeOwned;
@@ -84,6 +87,9 @@ pub const OP_MESH_INSPECT: &str = "mesh.inspect";
 /// Bridge operation name: render one inspection view (LM-009; read-only
 /// w.r.t. the staged scene — DESIGN.md 6.3 visual inspection).
 pub const OP_VIEW_RENDER: &str = "view.render";
+/// Bridge operation name: assign a material intent to a tracked mesh
+/// object (LM-019 material realization; DESIGN.md 9.1).
+pub const OP_MATERIAL_ASSIGN: &str = "material.assign";
 /// Upper bound on render dimensions in pixels, mirrored by the bridge
 /// (LM-009).
 pub const MAX_DIMENSION_PX: u32 = 16_384;
@@ -839,6 +845,100 @@ pub fn render_request(
     ))
 }
 
+/// Builds the wire JSON of one resolved texture reference: the absolute
+/// resolved path plus the explicit color space (and the recorded
+/// checksum when present). Returns `None` when `reference` is `None`.
+///
+/// The report is known clean when this runs, so every referenced image
+/// has a resolved entry; the error fallback is unreachable in practice
+/// and only guards against future resolver drift.
+fn resolved_texture_json(
+    report: &ImageDependencyReport,
+    reference: Option<&TextureReference>,
+) -> Result<Option<Value>, ContractError> {
+    let Some(reference) = reference else {
+        return Ok(None);
+    };
+    let Some(resolved) = report
+        .resolved
+        .iter()
+        .find(|image| &image.reference == reference)
+        .map(|image| image.absolute_path.clone())
+    else {
+        return Err(ContractError::invalid_field(
+            "intent images",
+            format!(
+                "'{}' was not resolved although the report was clean",
+                reference.path
+            ),
+        ));
+    };
+    let mut value = json!({
+        "path": resolved.to_string_lossy(),
+        "color_space": reference.color_space.wire(),
+    });
+    if let Some(checksum) = &reference.sha256 {
+        value["sha256"] = json!(checksum);
+    }
+    Ok(Some(value))
+}
+
+/// Builds a validated `material.assign` request (LM-019; DESIGN.md 9.1).
+///
+/// The intent is re-validated here even though [`MaterialIntent`] is
+/// normally constructed through a validating API: its fields are public,
+/// so a struct literal could carry out-of-range or non-finite components.
+/// Every image reference is then resolved against `project_root` through
+/// the core resolver *before* any job is spawned — the bridge only ever
+/// receives absolute, safely-resolved paths (existence, canonical
+/// containment and checksums are the resolver's job, tested in core).
+/// When any reference cannot be resolved, the request is refused with an
+/// exhaustive report of every problem; no job runs and the scene is never
+/// touched.
+///
+/// # Errors
+///
+/// [`ContractError::InvalidField`] for a non-absolute scene path, an
+/// invalid intent or a dirty image dependency report (the reason lists
+/// every missing/mismatched image together);
+/// [`ContractError::NonFiniteNumber`] for non-finite intent components.
+pub fn material_assign_request(
+    scene_path: &Path,
+    project_root: &Path,
+    object_id: &ObjectId,
+    material_id: &MaterialId,
+    intent: &MaterialIntent,
+) -> Result<BridgeRequest, ContractError> {
+    let scene = scene_path_string(scene_path)?;
+    intent.validate()?;
+    let report = resolve_intent_images(project_root, intent);
+    if !report.is_clean() {
+        return Err(ContractError::invalid_field(
+            "intent images",
+            report.describe_issues(),
+        ));
+    }
+    let base_color_image = resolved_texture_json(&report, intent.base_color_image.as_ref())?;
+    let roughness_image = resolved_texture_json(&report, intent.roughness_image.as_ref())?;
+    let normal_image = resolved_texture_json(&report, intent.normal_image.as_ref())?;
+    Ok(BridgeRequest::new(
+        OP_MATERIAL_ASSIGN,
+        Some(json!({
+            "scene_path": scene,
+            "object_id": object_id.as_str(),
+            "material_id": material_id.as_str(),
+            "intent": {
+                "base_color": intent.base_color,
+                "roughness": intent.roughness,
+                "metallic": intent.metallic,
+                "base_color_image": base_color_image,
+                "roughness_image": roughness_image,
+                "normal_image": normal_image,
+            },
+        })),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Staged native files (DESIGN.md 7.3)
 // ---------------------------------------------------------------------------
@@ -1404,6 +1504,53 @@ pub struct InspectResult {
     pub saved: bool,
 }
 
+/// One image realized into a Blender material (LM-019; DESIGN.md 9.1:
+/// track texture paths and color space).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssignedImageRecord {
+    /// The role the image plays (`base_color`, `roughness`, `normal`).
+    pub role: String,
+    /// Absolute path of the loaded image file.
+    pub path: String,
+    /// Blender color-space name applied to the image (`sRGB` /
+    /// `Non-Color`) — the intent's explicit color space, realized
+    /// verbatim with no implicit default.
+    pub color_space: String,
+    /// Image width in pixels as decoded by Blender.
+    pub width_px: u32,
+    /// Image height in pixels as decoded by Blender.
+    pub height_px: u32,
+}
+
+/// Typed result of `material.assign` (LM-019).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaterialAssignResult {
+    /// Operation echo (`material.assign`).
+    pub operation: String,
+    /// The staged scene path that was updated.
+    pub scene_path: String,
+    /// Whether an existing file was opened (false = cleared empty scene;
+    /// the object cannot exist then and the operation errors before
+    /// saving).
+    pub scene_loaded: bool,
+    /// Stable id of the object that received the material.
+    pub object_id: String,
+    /// Stable id of the material (tracked via `lm_material_id`).
+    pub material_id: String,
+    /// Final display name of the material datablock.
+    pub material_name: String,
+    /// Whether the object's mesh carries a UV map (image textures need
+    /// one to be sampleable).
+    pub has_uv_map: bool,
+    /// Images linked into the material's shader graph.
+    pub images: Vec<AssignedImageRecord>,
+    /// Features of the intent this realization does not cover (LM-019
+    /// records gaps instead of failing or silently changing them).
+    pub unsupported_features: Vec<String>,
+    /// Whether the accepted revision was saved (always true on success).
+    pub saved: bool,
+}
+
 /// Extracts and validates the typed result document of an operation.
 fn parse_result<T: DeserializeOwned>(
     response: &BridgeResponse,
@@ -1580,6 +1727,18 @@ pub fn create_fixture_result(response: &BridgeResponse) -> Result<FixtureResult,
 /// typed inspect schema.
 pub fn inspect_result(response: &BridgeResponse) -> Result<InspectResult, ContractError> {
     parse_result(response, OP_MESH_INSPECT)
+}
+
+/// Parses a `material.assign` result (LM-019).
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response does not match the
+/// typed material-assign schema.
+pub fn material_assign_result(
+    response: &BridgeResponse,
+) -> Result<MaterialAssignResult, ContractError> {
+    parse_result(response, OP_MATERIAL_ASSIGN)
 }
 
 // ---------------------------------------------------------------------------
@@ -3059,6 +3218,201 @@ mod tests {
 
         let error = apply_modifiers_request(Path::new("relative.blend"), &id).unwrap_err();
         assert_eq!(error.category(), ErrorCategory::InvalidInput);
+    }
+
+    fn material_id(value: &str) -> MaterialId {
+        MaterialId::new(value).expect("test ids are valid tokens")
+    }
+
+    fn temp_project_root(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "lm019-ops-{}-{tag}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).expect("create temp project root");
+        path
+    }
+
+    #[test]
+    fn material_builder_builds_resolved_payload() {
+        use libremodeler_core::material::{ColorSpace, MaterialIntent, TextureReference};
+
+        let root = temp_project_root("resolved");
+        std::fs::create_dir_all(root.join("textures")).expect("texture dir");
+        std::fs::write(root.join("textures").join("albedo.png"), b"albedo bytes")
+            .expect("write texture");
+        std::fs::write(root.join("normal.png"), b"normal bytes").expect("write texture");
+        let checksum = sha256_hex(b"albedo bytes");
+
+        let intent = MaterialIntent::try_new([0.8, 0.2, 0.1, 1.0], 0.4, 0.0)
+            .expect("valid intent")
+            .with_base_color_image(
+                TextureReference::try_new(
+                    "textures/albedo.png",
+                    ColorSpace::Srgb,
+                    Some(checksum.clone()),
+                )
+                .expect("valid reference"),
+            )
+            .with_normal_image(
+                TextureReference::try_new("normal.png", ColorSpace::NonColor, None)
+                    .expect("valid reference"),
+            );
+
+        let request = material_assign_request(
+            Path::new("/tmp/lm007-unit/scene.blend"),
+            &root,
+            &object_id("cube-1"),
+            &material_id("steel"),
+            &intent,
+        )
+        .expect("clean report builds");
+        assert_eq!(request.operation, OP_MATERIAL_ASSIGN);
+        let payload = request.payload.expect("payload");
+        assert_eq!(payload["scene_path"], "/tmp/lm007-unit/scene.blend");
+        assert_eq!(payload["object_id"], "cube-1");
+        assert_eq!(payload["material_id"], "steel");
+
+        let intent_payload = &payload["intent"];
+        assert_eq!(intent_payload["base_color"], json!([0.8, 0.2, 0.1, 1.0]));
+        assert_eq!(intent_payload["roughness"], 0.4);
+        assert_eq!(intent_payload["metallic"], 0.0);
+
+        // Image references travel as absolute resolved paths with their
+        // explicit color spaces; the checksum is carried when present.
+        let base_image = &intent_payload["base_color_image"];
+        assert_eq!(
+            base_image["path"],
+            root.join("textures")
+                .join("albedo.png")
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(base_image["color_space"], "srgb");
+        assert_eq!(base_image["sha256"], checksum);
+        let normal_image = &intent_payload["normal_image"];
+        assert_eq!(
+            normal_image["path"],
+            root.join("normal.png").to_string_lossy().as_ref()
+        );
+        assert_eq!(normal_image["color_space"], "non_color");
+        // An absent checksum is omitted, not sent as null.
+        assert!(normal_image.get("sha256").is_none());
+        // No image roles: null placeholders keep the wire shape stable.
+        assert!(intent_payload["roughness_image"].is_null());
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn material_builder_reports_missing_images_exhaustively() {
+        use libremodeler_core::material::{ColorSpace, MaterialIntent, TextureReference};
+
+        let root = temp_project_root("missing");
+        let intent = MaterialIntent::try_new([0.5; 4], 0.5, 0.5)
+            .expect("valid intent")
+            .with_base_color_image(
+                TextureReference::try_new("textures/gone.png", ColorSpace::Srgb, None)
+                    .expect("valid reference"),
+            )
+            .with_normal_image(
+                TextureReference::try_new("also-gone.png", ColorSpace::NonColor, None)
+                    .expect("valid reference"),
+            );
+
+        let error = material_assign_request(
+            Path::new("/tmp/lm007-unit/scene.blend"),
+            &root,
+            &object_id("cube-1"),
+            &material_id("steel"),
+            &intent,
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        // Every problem is reported together, not just the first.
+        let message = error.to_string();
+        assert!(message.contains("textures/gone.png"), "{message}");
+        assert!(message.contains("also-gone.png"), "{message}");
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn material_builder_revalidates_intent_and_scene_path() {
+        use libremodeler_core::material::{ColorSpace, MaterialIntent, TextureReference};
+
+        let root = temp_project_root("revalidate");
+        let object = object_id("cube-1");
+        let material = material_id("steel");
+
+        // A struct literal bypasses try_new; the builder re-validates.
+        let broken = MaterialIntent {
+            base_color: [1.5, 0.0, 0.0, 1.0],
+            ..MaterialIntent::try_new([0.5; 4], 0.5, 0.5).expect("valid intent")
+        };
+        let error = material_assign_request(
+            Path::new("/tmp/lm007-unit/scene.blend"),
+            &root,
+            &object,
+            &material,
+            &broken,
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("base_color"), "{error}");
+
+        let nonfinite = MaterialIntent {
+            roughness: f64::NAN,
+            ..MaterialIntent::try_new([0.5; 4], 0.5, 0.5).expect("valid intent")
+        };
+        assert!(
+            material_assign_request(
+                Path::new("/tmp/lm007-unit/scene.blend"),
+                &root,
+                &object,
+                &material,
+                &nonfinite,
+            )
+            .is_err()
+        );
+
+        // Unsafe image references are refused before any job is spawned,
+        // even though the scene path is valid.
+        let unsafe_intent = MaterialIntent::try_new([0.5; 4], 0.5, 0.5)
+            .expect("valid intent")
+            .with_base_color_image(TextureReference {
+                path: "../escape.png".to_owned(),
+                color_space: ColorSpace::Srgb,
+                sha256: None,
+            });
+        let error = material_assign_request(
+            Path::new("/tmp/lm007-unit/scene.blend"),
+            &root,
+            &object,
+            &material,
+            &unsafe_intent,
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        // The lexical '..' violation is refused before any job is spawned.
+        assert!(error.to_string().contains(".."), "{error}");
+
+        let error = material_assign_request(
+            Path::new("relative.blend"),
+            &root,
+            &object,
+            &material,
+            &MaterialIntent::try_new([0.5; 4], 0.5, 0.5).expect("valid intent"),
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::InvalidInput);
+        assert!(error.to_string().contains("scene_path"));
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
     fn boolean_document(operation: &str) -> Value {

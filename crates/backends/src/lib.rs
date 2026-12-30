@@ -51,12 +51,13 @@ pub use blender::{
     health_result, probe_autoexec_support, probe_version, run_job,
 };
 pub use blender_ops::{
-    AppliedModifierRecord, ArrayModifierRecord, ArrayResult, BevelLimitMethod, BevelModifierRecord,
-    BevelResult, BooleanModifierRecord, BooleanOperation, BooleanResult, BooleanSolver,
-    BridgeTransform, CreateResult, DescribeResult, FixtureKind, FixtureResult, InspectResult,
-    JoinResult, MAX_DIMENSION_PX, OP_APPLY_MODIFIERS, OP_ARRAY, OP_BEVEL, OP_BOOLEAN_DIFFERENCE,
-    OP_BOOLEAN_INTERSECT, OP_BOOLEAN_UNION, OP_CREATE_CUBE, OP_CREATE_CYLINDER, OP_CREATE_FIXTURE,
-    OP_CREATE_SPHERE, OP_JOIN, OP_MESH_INSPECT, OP_SCENE_DESCRIBE, OP_SET_PARENT, OP_TRANSFORM,
+    AppliedModifierRecord, ArrayModifierRecord, ArrayResult, AssignedImageRecord, BevelLimitMethod,
+    BevelModifierRecord, BevelResult, BooleanModifierRecord, BooleanOperation, BooleanResult,
+    BooleanSolver, BridgeTransform, CreateResult, DescribeResult, FixtureKind, FixtureResult,
+    InspectResult, JoinResult, MAX_DIMENSION_PX, MaterialAssignResult, OP_APPLY_MODIFIERS,
+    OP_ARRAY, OP_BEVEL, OP_BOOLEAN_DIFFERENCE, OP_BOOLEAN_INTERSECT, OP_BOOLEAN_UNION,
+    OP_CREATE_CUBE, OP_CREATE_CYLINDER, OP_CREATE_FIXTURE, OP_CREATE_SPHERE, OP_JOIN,
+    OP_MATERIAL_ASSIGN, OP_MESH_INSPECT, OP_SCENE_DESCRIBE, OP_SET_PARENT, OP_TRANSFORM,
     OP_VIEW_RENDER, ObjectRecord, ParentResult, PromotionOutcome, RenderDevice, RenderProvenance,
     StagedScene, TopologyChange, TransformResult, VerifiedRender, ViewCameraInfo, ViewFraming,
     ViewLighting, ViewRenderResult, ViewRenderSettings, apply_modifiers_request,
@@ -64,8 +65,9 @@ pub use blender_ops::{
     boolean_request, boolean_result, create_cube_request, create_cylinder_request,
     create_fixture_request, create_fixture_result, create_result, create_sphere_request,
     describe_request, describe_result, inspect_request, inspect_result, join_request, join_result,
-    render_request, set_parent_request, set_parent_result, transform_request, transform_result,
-    verify_render_output, view_render_result,
+    material_assign_request, material_assign_result, render_request, set_parent_request,
+    set_parent_result, transform_request, transform_result, verify_render_output,
+    view_render_result,
 };
 pub use extensions::{MOCK_NAMESPACE, widget_probe_definition};
 pub use mock::MockAdapter;

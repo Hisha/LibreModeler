@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "blender-bridge-v1.schema.json",
   "title": "LibreModeler Blender bridge protocol v1",
-  "description": "Versioned external contract for the LibreModeler <-> Blender bridge (DESIGN.md 7, 13.2; LM-006 launcher, LM-007 operations, LM-009 view rendering, LM-016 hard-surface operations). The Python bridge (adapters/blender/lm_bridge.py) is the authoritative runtime validator; this schema documents and pins the same contract so clients can validate requests and responses offline. Units are meters (_m) and radians throughout, in Blender's native right-handed Z-up frame, which is the LibreModeler canonical frame. Object identity is the lm_object_id custom property, addressed by object-id tokens (never display names). Every scene operation takes an absolute staged scene_path; successful mutations save back to it, rejected requests never touch it.",
+  "description": "Versioned external contract for the LibreModeler <-> Blender bridge (DESIGN.md 7, 13.2; LM-006 launcher, LM-007 operations, LM-009 view rendering, LM-016 hard-surface operations, LM-019 material realization). The Python bridge (adapters/blender/lm_bridge.py) is the authoritative runtime validator; this schema documents and pins the same contract so clients can validate requests and responses offline. Units are meters (_m) and radians throughout, in Blender's native right-handed Z-up frame, which is the LibreModeler canonical frame. Object identity is the lm_object_id custom property, addressed by object-id tokens (never display names); material identity is the lm_material_id custom property. Every scene operation takes an absolute staged scene_path; successful mutations save back to it, rejected requests never touch it.",
   "type": "object",
   "required": [
     "protocol_version",
@@ -38,7 +38,8 @@
         "mesh.bevel",
         "mesh.array",
         "object.apply_modifiers",
-        "view.render"
+        "view.render",
+        "material.assign"
       ]
     },
     "payload": {
@@ -391,6 +392,28 @@
         "properties": {
           "payload": {
             "$ref": "#/$defs/payloadApplyModifiers"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "material.assign"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadMaterialAssign"
           }
         },
         "required": [
@@ -845,6 +868,127 @@
         }
       }
     },
+    "textureReference": {
+      "description": "One image reference of a material intent (LM-019; DESIGN.md 9.1). The wire 'path' is ABSOLUTE: the launcher resolves the project-relative core reference against the project root (lexical safety, canonical containment, optional SHA-256 checksum) before spawning the job and refuses the request with an exhaustive report when any reference cannot be resolved. The color space is explicit — there is no implicit default on either side of the bridge.",
+      "type": "object",
+      "required": [
+        "path",
+        "color_space"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Absolute path of the resolved image file.",
+          "type": "string",
+          "minLength": 1
+        },
+        "color_space": {
+          "description": "Explicit color space wire token (mirrors libremodeler_core::material::ColorSpace::wire and COLOR_SPACES in adapters/blender/lm_bridge.py).",
+          "enum": [
+            "srgb",
+            "non_color"
+          ]
+        },
+        "sha256": {
+          "description": "Optional SHA-256 checksum (64 lowercase hex characters) recorded at reference time and verified by the launcher resolver.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "materialIntent": {
+      "description": "Backend-neutral material appearance (LM-019; DESIGN.md 9.1: base color, roughness, metallic, normal maps). Constants are numbers in [0, 1] interpreted as linear shader values; the bridge realizes them on a Principled BSDF. Base-color alpha below 1 is allowed at this layer but is recorded as an unsupported feature by the realization (transparency is out of LM-019 scope).",
+      "type": "object",
+      "required": [
+        "base_color",
+        "roughness",
+        "metallic"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "base_color": {
+          "description": "Base color as exactly four numbers (RGBA) in [0, 1].",
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        "roughness": {
+          "description": "Roughness constant in [0, 1].",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "metallic": {
+          "description": "Metallic constant in [0, 1].",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "base_color_image": {
+          "description": "Optional base-color (albedo) texture; null or absent when the channel is constant.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/textureReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "roughness_image": {
+          "description": "Optional roughness texture; null or absent when the channel is constant.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/textureReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "normal_image": {
+          "description": "Optional tangent-space normal-map texture; null or absent when unused.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/textureReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "payloadMaterialAssign": {
+      "description": "LM-019 material realization (material.assign): assigns a material intent to a tracked mesh object. Materials are tracked by the lm_material_id custom property; reassigning the same material id updates the existing datablock in place, so material revisions evolve without geometry revisions. The scene is saved only after every validation and mutation succeeded.",
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id",
+        "material_id",
+        "intent"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
+        },
+        "material_id": {
+          "$ref": "#/$defs/token"
+        },
+        "intent": {
+          "$ref": "#/$defs/materialIntent"
+        }
+      }
+    },
     "response": {
       "description": "Response envelope (bridge -> launcher). Validate response documents against this subschema: <this file>#/$defs/response. Exactly one of result (status ok) or error (status error) is present; Blender's own stdout/stderr are diagnostics and never protocol data.",
       "type": "object",
@@ -893,7 +1037,8 @@
                 "mesh.bevel",
                 "mesh.array",
                 "object.apply_modifiers",
-                "view.render"
+                "view.render",
+                "material.assign"
               ]
             }
           }

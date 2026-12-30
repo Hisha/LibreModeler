@@ -16,8 +16,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use libremodeler_core::CONTRACT_VERSION;
 use libremodeler_core::error::ErrorCategory;
 use libremodeler_core::id::{
-    ArtifactId, ConstraintId, PlanId, PlanStepId, ProjectId, RevisionId, RunId,
+    ArtifactId, ConstraintId, MaterialId, MaterialRevisionId, PlanId, PlanStepId, ProjectId,
+    RevisionId, RunId,
 };
+use libremodeler_core::material::{MaterialIntent, MaterialRevisionRecord};
 use libremodeler_core::operations::OperationName;
 use libremodeler_core::plan::{
     ContextBudget, ContextRecord, Plan, PlanProviderInfo, PlanSummary, PlannedStep, UserConstraint,
@@ -682,4 +684,258 @@ fn unsafe_plan_ids_are_rejected_by_storage() {
         store.load_plan(&evil),
         Err(StorageError::PathEscape { .. })
     ));
+}
+
+// ---------------------------------------------------------------------------
+// LM-019 — material revisions (DESIGN.md 9.1: independently traceable)
+// ---------------------------------------------------------------------------
+
+fn material_intent() -> MaterialIntent {
+    MaterialIntent::try_new([0.8, 0.2, 0.1, 1.0], 0.4, 0.0).unwrap()
+}
+
+fn material_revision(
+    material: &str,
+    revision: &str,
+    parent: Option<&str>,
+    geometry: Option<&str>,
+) -> MaterialRevisionRecord {
+    MaterialRevisionRecord::try_new(
+        project_id(),
+        MaterialId::new(material).unwrap(),
+        MaterialRevisionId::new(revision).unwrap(),
+        parent.map(|value| MaterialRevisionId::new(value).unwrap()),
+        geometry.map(|value| RevisionId::new(value).unwrap()),
+        material_intent(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn material_revision_round_trip_across_reopen() {
+    let tmp = TempDir::new("material-roundtrip");
+    let root = tmp.path().join("project");
+    let store = ProjectStore::init(&root, project_id(), "Material test").unwrap();
+
+    let first = material_revision("paint", "rev-1", None, None);
+    let second = material_revision("paint", "rev-2", Some("rev-1"), Some("rev-000001"));
+    store.save_material_revision(&first).unwrap();
+    store.save_material_revision(&second).unwrap();
+
+    // The documents live under materials/<material_id>/revisions/.
+    assert!(
+        root.join("materials")
+            .join("paint")
+            .join("revisions")
+            .join("rev-1.json")
+            .is_file()
+    );
+    assert!(
+        root.join("materials")
+            .join("paint")
+            .join("revisions")
+            .join("rev-2.json")
+            .is_file()
+    );
+
+    // Round-trip through a reopen: lineage survives, and the geometry
+    // link is optional metadata (the root revision has none).
+    let reopened = ProjectStore::open(&root).unwrap();
+    assert_eq!(
+        reopened
+            .load_material_revision(
+                &MaterialId::new("paint").unwrap(),
+                &MaterialRevisionId::new("rev-1").unwrap()
+            )
+            .unwrap(),
+        first
+    );
+    let loaded = reopened
+        .load_material_revision(
+            &MaterialId::new("paint").unwrap(),
+            &MaterialRevisionId::new("rev-2").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(loaded, second);
+    assert_eq!(
+        loaded.parent_revision.as_ref().map(|id| id.as_str()),
+        Some("rev-1")
+    );
+    assert_eq!(
+        loaded.geometry_revision.as_ref().map(RevisionId::as_str),
+        Some("rev-000001")
+    );
+
+    // Listing returns every revision sorted by file name.
+    let all = reopened
+        .material_revisions(&MaterialId::new("paint").unwrap())
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].revision_id.as_str(), "rev-1");
+    assert_eq!(all[1].revision_id.as_str(), "rev-2");
+
+    // Material revisions are additive: the store layout stays valid
+    // without a materials/ entry in LAYOUT_DIRS.
+    reopened.validate().unwrap();
+}
+
+#[test]
+fn material_revisions_of_unknown_material_are_empty() {
+    let tmp = TempDir::new("material-empty");
+    let root = tmp.path().join("project");
+    let store = ProjectStore::init(&root, project_id(), "Empty material test").unwrap();
+    let all = store
+        .material_revisions(&MaterialId::new("never-saved").unwrap())
+        .unwrap();
+    assert!(all.is_empty());
+}
+
+#[test]
+fn foreign_material_revisions_are_refused() {
+    let tmp = TempDir::new("material-foreign");
+    let root = tmp.path().join("project");
+    let store = ProjectStore::init(&root, project_id(), "Foreign material test").unwrap();
+
+    let mut record = material_revision("paint", "rev-1", None, None);
+    record.project_id = ProjectId::new("other-project").unwrap();
+    let err = store.save_material_revision(&record).unwrap_err();
+    assert_eq!(err.category(), ErrorCategory::InvalidInput);
+    assert!(matches!(err, StorageError::InvalidContract { .. }));
+}
+
+#[test]
+fn invalid_material_revisions_are_refused() {
+    let tmp = TempDir::new("material-invalid");
+    let root = tmp.path().join("project");
+    let store = ProjectStore::init(&root, project_id(), "Invalid material test").unwrap();
+
+    // Self-parenting fails record validation (same rule as geometry
+    // revisions). try_new rejects it, so craft the bypassing document
+    // directly (storage re-validates every saved record).
+    let record = MaterialRevisionRecord {
+        contract_version: CONTRACT_VERSION,
+        project_id: project_id(),
+        material_id: MaterialId::new("paint").unwrap(),
+        revision_id: MaterialRevisionId::new("rev-1").unwrap(),
+        parent_revision: Some(MaterialRevisionId::new("rev-1").unwrap()),
+        geometry_revision: None,
+        intent: material_intent(),
+    };
+    let err = store.save_material_revision(&record).unwrap_err();
+    assert!(matches!(err, StorageError::InvalidContract { .. }));
+
+    // Out-of-range intent components fail record validation too.
+    let mut bad_intent = material_intent();
+    bad_intent.roughness = 1.5;
+    let record = MaterialRevisionRecord {
+        contract_version: CONTRACT_VERSION,
+        project_id: project_id(),
+        material_id: MaterialId::new("paint").unwrap(),
+        revision_id: MaterialRevisionId::new("rev-2").unwrap(),
+        parent_revision: None,
+        geometry_revision: None,
+        intent: bad_intent,
+    };
+    let err = store.save_material_revision(&record).unwrap_err();
+    assert!(matches!(err, StorageError::InvalidContract { .. }));
+}
+
+#[test]
+fn material_revision_file_name_must_match_revision_id() {
+    let tmp = TempDir::new("material-mismatch");
+    let root = tmp.path().join("project");
+    let store = ProjectStore::init(&root, project_id(), "Mismatch material test").unwrap();
+
+    store
+        .save_material_revision(&material_revision("paint", "rev-1", None, None))
+        .unwrap();
+
+    // A document whose content names a different revision is refused.
+    store
+        .save_material_revision(&material_revision("paint", "rev-2", None, None))
+        .unwrap();
+    fs::copy(
+        root.join("materials")
+            .join("paint")
+            .join("revisions")
+            .join("rev-2.json"),
+        root.join("materials")
+            .join("paint")
+            .join("revisions")
+            .join("rev-1.json"),
+    )
+    .unwrap();
+    let err = store
+        .load_material_revision(
+            &MaterialId::new("paint").unwrap(),
+            &MaterialRevisionId::new("rev-1").unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(err.category(), ErrorCategory::InvalidInput);
+    assert!(matches!(err, StorageError::CorruptManifest { .. }));
+
+    // The listing fails closed on the same mismatch.
+    let err = store
+        .material_revisions(&MaterialId::new("paint").unwrap())
+        .unwrap_err();
+    assert!(matches!(err, StorageError::CorruptManifest { .. }));
+}
+
+#[test]
+fn unsafe_material_ids_are_rejected_by_storage() {
+    let tmp = TempDir::new("material-unsafe-id");
+    let root = tmp.path().join("project");
+    let store = ProjectStore::init(&root, project_id(), "Unsafe material id test").unwrap();
+
+    // Token rules allow '/' and '..', so storage applies stem checks.
+    let record = MaterialRevisionRecord::try_new(
+        project_id(),
+        MaterialId::new("paint/../evil").unwrap(),
+        MaterialRevisionId::new("rev-1").unwrap(),
+        None,
+        None,
+        material_intent(),
+    )
+    .unwrap();
+    let err = store.save_material_revision(&record).unwrap_err();
+    assert!(matches!(err, StorageError::PathEscape { .. }));
+    assert_eq!(err.category(), ErrorCategory::InvalidInput);
+
+    assert!(matches!(
+        store.material_revisions(&MaterialId::new("paint/../evil").unwrap()),
+        Err(StorageError::PathEscape { .. })
+    ));
+}
+
+#[test]
+fn future_version_material_revisions_are_rejected() {
+    let tmp = TempDir::new("material-future");
+    let root = tmp.path().join("project");
+    let store = ProjectStore::init(&root, project_id(), "Future material test").unwrap();
+
+    store
+        .save_material_revision(&material_revision("paint", "rev-1", None, None))
+        .unwrap();
+
+    // Tamper the persisted document's contract version.
+    let path = root
+        .join("materials")
+        .join("paint")
+        .join("revisions")
+        .join("rev-1.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let tampered = text.replace(
+        &format!("\"contract_version\": {CONTRACT_VERSION}"),
+        &format!("\"contract_version\": {}", CONTRACT_VERSION + 1),
+    );
+    assert_ne!(tampered, text, "tampering must change the document");
+    fs::write(&path, tampered).unwrap();
+
+    let err = store
+        .load_material_revision(
+            &MaterialId::new("paint").unwrap(),
+            &MaterialRevisionId::new("rev-1").unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, StorageError::FutureVersion { .. }));
 }

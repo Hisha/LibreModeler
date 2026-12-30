@@ -242,6 +242,67 @@ VALID = [
             },
         ),
     ),
+    (
+        "material.assign (minimal: constants only, no images)",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {
+                    "base_color": [0.8, 0.2, 0.1, 1.0],
+                    "roughness": 0.4,
+                    "metallic": 0.0,
+                },
+            },
+        ),
+    ),
+    (
+        "material.assign (all three image roles, explicit color spaces, checksum)",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "painted-steel",
+                "intent": {
+                    "base_color": [1.0, 1.0, 1.0, 1.0],
+                    "roughness": 0.0,
+                    "metallic": 1.0,
+                    "base_color_image": {
+                        "path": "/tmp/lm007-schema/textures/albedo.png",
+                        "color_space": "srgb",
+                        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    },
+                    "roughness_image": {
+                        "path": "/tmp/lm007-schema/textures/rough.png",
+                        "color_space": "non_color",
+                    },
+                    "normal_image": {
+                        "path": "/tmp/lm007-schema/textures/normal.png",
+                        "color_space": "non_color",
+                    },
+                },
+            },
+        ),
+    ),
+    (
+        "material.assign (boundary values; alpha below 1 is legal intent)",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "glass",
+                "intent": {
+                    "base_color": [0.0, 0.0, 0.0, 0.25],
+                    "roughness": 0.0,
+                    "metallic": 1.0,
+                },
+            },
+        ),
+    ),
 ]
 
 INVALID = [
@@ -579,6 +640,185 @@ INVALID = [
         "view.render without payload",
         req("view.render"),
     ),
+    (
+        "material.assign without intent",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+            },
+        ),
+    ),
+    (
+        "material.assign intent without base_color",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {"roughness": 0.5, "metallic": 0.5},
+            },
+        ),
+    ),
+    (
+        "material.assign base_color with three components",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {
+                    "base_color": [1.0, 0.5, 0.0],
+                    "roughness": 0.5,
+                    "metallic": 0.5,
+                },
+            },
+        ),
+    ),
+    (
+        "material.assign base_color component above 1",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {
+                    "base_color": [1.5, 0.0, 0.0, 1.0],
+                    "roughness": 0.5,
+                    "metallic": 0.5,
+                },
+            },
+        ),
+    ),
+    (
+        "material.assign roughness below 0",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {
+                    "base_color": [0.5, 0.5, 0.5, 1.0],
+                    "roughness": -0.1,
+                    "metallic": 0.5,
+                },
+            },
+        ),
+    ),
+    (
+        "material.assign metallic above 1",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {
+                    "base_color": [0.5, 0.5, 0.5, 1.0],
+                    "roughness": 0.5,
+                    "metallic": 1.0001,
+                },
+            },
+        ),
+    ),
+    (
+        "material.assign unknown intent field",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {
+                    "base_color": [0.5, 0.5, 0.5, 1.0],
+                    "roughness": 0.5,
+                    "metallic": 0.5,
+                    "sheen": 0.1,
+                },
+            },
+        ),
+    ),
+    (
+        "material.assign image without color_space (explicit is required)",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {
+                    "base_color": [0.5, 0.5, 0.5, 1.0],
+                    "roughness": 0.5,
+                    "metallic": 0.5,
+                    "base_color_image": {"path": "/tmp/lm007-schema/textures/albedo.png"},
+                },
+            },
+        ),
+    ),
+    (
+        "material.assign image with unknown color_space token",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {
+                    "base_color": [0.5, 0.5, 0.5, 1.0],
+                    "roughness": 0.5,
+                    "metallic": 0.5,
+                    "normal_image": {
+                        "path": "/tmp/lm007-schema/textures/normal.png",
+                        "color_space": "linear",
+                    },
+                },
+            },
+        ),
+    ),
+    (
+        "material.assign image with malformed sha256",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {
+                    "base_color": [0.5, 0.5, 0.5, 1.0],
+                    "roughness": 0.5,
+                    "metallic": 0.5,
+                    "base_color_image": {
+                        "path": "/tmp/lm007-schema/textures/albedo.png",
+                        "color_space": "srgb",
+                        "sha256": "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855",
+                    },
+                },
+            },
+        ),
+    ),
+    (
+        "material.assign unknown top-level field",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {
+                    "base_color": [0.5, 0.5, 0.5, 1.0],
+                    "roughness": 0.5,
+                    "metallic": 0.5,
+                },
+                "revision_id": "rev-1",
+            },
+        ),
+    ),
 ]
 
 failures = 0
@@ -740,6 +980,45 @@ numerical_failure_response = {
         "component(s) on object 'housing'; the accepted revision was not saved",
     },
 }
+material_response = {
+    "protocol_version": 1,
+    "request_id": "req-7",
+    "status": "ok",
+    # LM-019 material result: the material datablock (tracked via
+    # lm_material_id), the realized images with their explicit color
+    # spaces and decoded dimensions, and any intent features the
+    # realization does not cover. saved is true on success.
+    "result": {
+        "operation": "material.assign",
+        "scene_path": SCENE,
+        "scene_loaded": True,
+        "object_id": "cube-1",
+        "material_id": "painted-steel",
+        "material_name": "painted-steel",
+        "has_uv_map": True,
+        "images": [
+            {
+                "role": "base_color",
+                "path": "/tmp/lm007-schema/textures/albedo.png",
+                "color_space": "sRGB",
+                "width_px": 64,
+                "height_px": 64,
+            },
+            {
+                "role": "normal",
+                "path": "/tmp/lm007-schema/textures/normal.png",
+                "color_space": "Non-Color",
+                "width_px": 64,
+                "height_px": 64,
+            },
+        ],
+        "unsupported_features": [
+            "base color alpha 0.500000 below 1: transparency not realized "
+            "(material realized opaque)"
+        ],
+        "saved": True,
+    },
+}
 capability_gap_response = {
     "protocol_version": 1,
     "request_id": "req-6",
@@ -763,6 +1042,7 @@ for label, response, should_pass in [
     ("inspect ok response", inspect_response, True),
     ("view.render ok response", render_response, True),
     ("boolean ok response", boolean_response, True),
+    ("material.assign ok response", material_response, True),
     ("error response", error_response, True),
     ("numerical_failure response", numerical_failure_response, True),
     ("capability_gap response", capability_gap_response, True),
