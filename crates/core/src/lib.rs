@@ -77,6 +77,7 @@ pub fn describe() -> String {
 }
 
 pub mod backend;
+pub mod bake;
 pub mod benchmark;
 pub mod capability;
 pub mod checks;
@@ -95,6 +96,7 @@ pub mod recovery;
 pub mod registry;
 pub mod run;
 pub mod storage;
+pub mod texture_deps;
 pub mod units;
 pub mod vision;
 
@@ -103,6 +105,7 @@ pub use backend::{
     InspectedObject, InspectionReport, LifecycleState, RenderArtifact, RenderRequest, RenderView,
     execute_operation,
 };
+pub use bake::{BakeAssessment, BakeSourceKind, assess_bake_support};
 pub use capability::{BackendDescriptor, OperationCapability};
 pub use checks::{
     CheckKind, CheckPlan, CheckReport, CheckResult, CheckSpec, CheckStatus, CheckValue,
@@ -159,6 +162,10 @@ pub use run::{
     RunStateRecord,
 };
 pub use storage::{ProjectStore, StorageError};
+pub use texture_deps::{
+    ProjectTextureDependency, ProjectTextureIssue, ProjectTextureReport, ResolvedProjectTexture,
+    collect_project_textures,
+};
 pub use units::{
     Axis, COORDINATE_HANDINESS, COORDINATE_UP_AXIS, Handedness, MILLIMETERS_PER_METER, Transform,
     Vector3, degrees_to_radians, meters_to_millimeters, millimeters_to_meters, radians_to_degrees,

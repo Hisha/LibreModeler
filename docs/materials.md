@@ -128,7 +128,11 @@ materials and record unsupported features"):
     is forced to 1 — and the gap names the requested alpha;
   - a texture assigned to an object **without a UV layer**: the material
     is still assigned and linked, but the gap records the missing UV
-    coordinates (DESIGN.md 9.1 UV-availability check).
+    coordinates (DESIGN.md 9.1 UV-availability check). LM-020 added the
+    hard-fail path for texture *deliverables*: with `require_uvs: true`
+    the request fails before any mutation, and UVs can be generated with
+    the documented initial method (`mesh.uv_unwrap`) — see
+    [`uv.md`](uv.md).
 - The result (`MaterialAssignResult`) records the material name, decoded
   image dimensions and color spaces, the UV check outcome, the unsupported
   features and whether the revision was saved.

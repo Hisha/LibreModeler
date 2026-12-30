@@ -278,6 +278,7 @@ fn assign(
     object: &str,
     material: &str,
     intent: &MaterialIntent,
+    require_uvs: bool,
 ) -> MaterialAssignResult {
     let request = material_assign_request(
         staged.scene_path(),
@@ -285,6 +286,7 @@ fn assign(
         &object_id(object),
         &material_id(material),
         intent,
+        require_uvs,
     )
     .expect("intent with resolvable images builds");
     let response = staged.run(&request).expect("material.assign job");
@@ -293,6 +295,10 @@ fn assign(
     assert_eq!(result.scene_path, staged.scene_path().display().to_string());
     assert_eq!(result.object_id, object);
     assert_eq!(result.material_id, material);
+    assert_eq!(
+        result.require_uvs, require_uvs,
+        "the caller policy is echoed back"
+    );
     assert!(result.saved, "a successful assignment saves the revision");
     result
 }
@@ -498,7 +504,14 @@ fn real_blender_material_assign_persists_and_reopens() {
                 .expect("valid reference"),
         );
 
-    let assigned = assign(&staged, test.path(), "cube-1", "painted-steel", &intent_v1);
+    let assigned = assign(
+        &staged,
+        test.path(),
+        "cube-1",
+        "painted-steel",
+        &intent_v1,
+        false,
+    );
     assert!(assigned.scene_loaded, "the staged scene was opened");
     assert!(assigned.has_uv_map, "cube primitives carry a UV map");
     assert!(
@@ -547,7 +560,14 @@ fn real_blender_material_assign_persists_and_reopens() {
             TextureReference::try_new("textures/normal.png", ColorSpace::NonColor, None)
                 .expect("valid reference"),
         );
-    let reassigned = assign(&staged, test.path(), "cube-1", "painted-steel", &intent_v2);
+    let reassigned = assign(
+        &staged,
+        test.path(),
+        "cube-1",
+        "painted-steel",
+        &intent_v2,
+        false,
+    );
     assert_eq!(
         reassigned.material_name, assigned.material_name,
         "reassignment reuses the tracked datablock in place"
@@ -685,7 +705,7 @@ fn real_blender_alpha_below_one_is_recorded_not_hidden() {
 
     let intent = MaterialIntent::try_new([0.2, 0.4, 0.8, 0.5], 0.5, 0.0)
         .expect("alpha below 1 is legal intent");
-    let assigned = assign(&staged, test.path(), "cube-1", "ghost", &intent);
+    let assigned = assign(&staged, test.path(), "cube-1", "ghost", &intent, false);
     assert!(assigned.has_uv_map);
     assert_eq!(assigned.images.len(), 0, "no images in this intent");
     assert_eq!(
@@ -752,7 +772,7 @@ fn real_blender_texture_without_uv_map_records_gap() {
             )
             .expect("valid reference"),
         );
-    let assigned = assign(&staged, test.path(), "plane-1", "sheet", &intent);
+    let assigned = assign(&staged, test.path(), "plane-1", "sheet", &intent, false);
 
     assert!(
         !assigned.has_uv_map,
@@ -821,6 +841,7 @@ fn real_blender_missing_textures_are_reported() {
         &object,
         &material,
         &intent,
+        false,
     )
     .expect_err("missing images must refuse the request");
     assert_eq!(error.category(), ErrorCategory::InvalidInput);
@@ -964,6 +985,7 @@ fn real_blender_invalid_ranges_and_color_spaces_are_rejected() {
         &object_id("cube-1"),
         &material_id("steel"),
         &broken,
+        false,
     )
     .expect_err("the builder re-validates the intent");
     assert_eq!(error.category(), ErrorCategory::InvalidInput);
@@ -1002,7 +1024,14 @@ fn real_blender_material_inspection_render_records_settings() {
             )
             .expect("valid reference"),
         );
-    let assigned = assign(&staged, test.path(), "cube-1", "painted-steel", &intent);
+    let assigned = assign(
+        &staged,
+        test.path(),
+        "cube-1",
+        "painted-steel",
+        &intent,
+        false,
+    );
     assert!(assigned.has_uv_map);
 
     // The material changed the staged revision; the render must record

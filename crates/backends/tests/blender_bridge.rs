@@ -285,7 +285,8 @@ if op == "scene.describe":
             "transform": {"translation_m": [0.0, 0.0, 0.0],
                           "rotation_radians": [0.0, 0.0, 0.0],
                           "scale": 1.0},
-            "vertex_count": 64}],
+            "vertex_count": 64,
+            "uv_layers": ["UVMap"]}],
         "saved": False,
     }
 elif op == "mesh.create_cylinder":

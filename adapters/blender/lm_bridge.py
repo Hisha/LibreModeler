@@ -37,7 +37,7 @@ or, on failure::
     {"protocol_version": 1, "request_id": "<id>", "status": "error",
      "error": {"category": "invalid_input", "detail": "..."}}
 
-Operations (LM-007, LM-008, LM-009, LM-016, LM-019; DESIGN.md 6.3, 7.2, 9.1). Every scene operation takes a
+Operations (LM-007, LM-008, LM-009, LM-016, LM-019, LM-020; DESIGN.md 6.3, 7.2, 9.1). Every scene operation takes a
 ``scene_path`` payload field: an absolute path to the staged native
 ``.blend`` file. The job loads that file when it exists and otherwise
 starts from a cleared (empty) scene; a successful mutation is saved back
@@ -55,6 +55,7 @@ failures, 2 for usage errors (bad argv). An uncaught exception would exit
 ``--python-exit-code 1``.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -81,7 +82,36 @@ SUPPORTED_OPERATIONS = (
     "object.apply_modifiers",
     "view.render",
     "material.assign",
+    "mesh.uv_unwrap",
+    "mesh.uv_validate",
 )
+# The documented initial UV method (LM-020; DESIGN.md 9.1 "validate
+# material assignments and UV availability"; normative docs: docs/uv.md).
+#
+# ``bpy.ops.uv.smart_project`` with these fixed parameters was verified
+# against real Blender 5.3.0 in headless mode: it is deterministic across
+# processes (identical SHA-256 of the full loop-coordinate set for two
+# separate Blender runs), produces coordinates inside [0, 1], packs faces
+# into non-overlapping islands on simple fixtures, and *creates* the UV
+# layer that UV-less fixtures (``open_plane``) need. The parameters are
+# part of the operation contract — not per-call knobs — so repeated
+# unwraps of the same geometry reproduce exactly.
+#
+# ``bpy.ops.uv.cube_project`` was probed and rejected: in Blender 5.3 it
+# maps every face to the full unit square (all face pairs fully overlap),
+# which would contradict the overlap validation below.
+UV_ANGLE_LIMIT = 1.15253  # smart-project angle limit (~66 degrees, default)
+UV_ISLAND_MARGIN = 0.02  # margin between packed UV islands
+# Validation tolerances (docs/uv.md): coordinates outside [0, 1] beyond
+# this epsilon count as out of range; face UV bounding boxes whose
+# intersection exceeds this epsilon in *both* axes count as overlapping
+# (a conservative approximation: it can report overlap for faces whose
+# triangles do not actually overlap, never the reverse).
+UV_RANGE_EPSILON = 1e-9
+UV_OVERLAP_EPSILON = 1e-9
+# Overlap examples are capped so a pathological mesh cannot flood the
+# protocol; the total pair count is always reported.
+UV_OVERLAP_EXAMPLE_LIMIT = 16
 # Deterministic test-fixture generators (LM-008 acceptance criteria:
 # "known closed, open and invalid mesh fixtures"). The closed fixture is
 # the existing mesh.create_cube primitive; these two cover the open and
@@ -375,6 +405,14 @@ def object_record(obj):
             "scale": _clean(scale[0]),
         },
         "vertex_count": int(len(obj.data.vertices)) if obj.type == "MESH" else 0,
+        # UV layer assignment tracking (LM-020; DESIGN.md 10.1 scene
+        # evidence): the names of every UV layer on the mesh, sorted;
+        # empty for non-mesh objects and for meshes without UV layers.
+        "uv_layers": (
+            sorted(layer.name for layer in obj.data.uv_layers)
+            if obj.type == "MESH"
+            else []
+        ),
     }
 
 
@@ -1663,17 +1701,40 @@ def handle_material_assign(payload):
     mutation succeeded; a rejected request never touches it.
     """
     require_payload(payload)
-    reject_unknown_keys(payload, ("scene_path", "object_id", "material_id", "intent"))
+    reject_unknown_keys(
+        payload, ("scene_path", "object_id", "material_id", "intent", "require_uvs")
+    )
     scene_path = require_scene_path(payload)
     object_id = require_object_id(payload, "object_id")
     material_id = require_object_id(payload, "material_id")
     intent = require_material_intent(payload)
+    # Caller policy (LM-020 acceptance: "missing UVs fail when a
+    # requested texture deliverable requires them"): when `require_uvs`
+    # is true, an intent carrying image references needs a UV layer on
+    # the target object, and the request fails *before any mutation* if
+    # the layer is missing. The default (false) keeps the LM-019
+    # permissive behavior: the material is assigned and linked, and the
+    # missing-UV gap is recorded in the result.
+    require_uvs = payload.get("require_uvs", False)
+    if not isinstance(require_uvs, bool):
+        raise InvalidInputError("require_uvs must be a boolean")
 
     scene_loaded = load_scene(scene_path)
     obj = require_object(payload, "object_id")
     if obj.type != "MESH":
         raise InvalidInputError(
             "material.assign requires a mesh object, '%s' is %s" % (object_id, obj.type)
+        )
+
+    carries_images = any(
+        intent[key] is not None
+        for key in ("base_color_image", "roughness_image", "normal_image")
+    )
+    if require_uvs and carries_images and len(obj.data.uv_layers) == 0:
+        raise InvalidInputError(
+            "require_uvs: object '%s' has no UV map; a texture deliverable "
+            "requires UV coordinates (run mesh.uv_unwrap on the object first)"
+            % object_id
         )
 
     import bpy
@@ -1788,10 +1849,246 @@ def handle_material_assign(payload):
         "material_id": material_id,
         "material_name": material.name,
         "has_uv_map": bool(has_uv_map),
+        "require_uvs": require_uvs,
         "images": image_records,
         "unsupported_features": unsupported_features,
         "saved": True,
     }
+
+
+# ---------------------------------------------------------------------------
+# UV operations (LM-020; DESIGN.md 9.1 "validate material assignments and
+# UV availability for texture-based deliverables"; docs/uv.md)
+# ---------------------------------------------------------------------------
+
+
+def uv_layer_names(obj):
+    """Sorted names of every UV layer on `obj`'s mesh (LM-020 tracking).
+
+    Empty for non-mesh objects and for meshes without UV layers.
+    """
+    if obj.type != "MESH":
+        return []
+    return sorted(layer.name for layer in obj.data.uv_layers)
+
+
+def unwrap_mesh_uv(obj):
+    """Runs the documented initial UV method on `obj` (LM-020).
+
+    ``bpy.ops.uv.smart_project`` with the fixed ``UV_ANGLE_LIMIT`` /
+    ``UV_ISLAND_MARGIN`` parameters (verified deterministic across
+    processes against Blender 5.3.0; see the constant block and
+    docs/uv.md). The operation creates the UV layer that UV-less meshes
+    need and updates the existing active layer in place otherwise.
+    """
+    import bpy
+
+    bpy.context.view_layer.objects.active = obj
+    for selected in bpy.context.selected_objects:
+        selected.select_set(False)
+    obj.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.smart_project(
+        angle_limit=UV_ANGLE_LIMIT, island_margin=UV_ISLAND_MARGIN
+    )
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def collect_uv_data(obj):
+    """Reads the active UV layer of `obj` into JSON-safe Python values.
+
+    Returns a dict with:
+
+    - ``uv_layers``: sorted names of every UV layer (tracking);
+    - ``active_uv_layer``: the active layer name, or ``None``;
+    - ``loop_count``: loops in the active layer (0 without one);
+    - ``coordinates``: ``[[u, v], ...]`` for every loop (internal —
+      never sent over the protocol; non-finite values cannot travel
+      through JSON and are counted by the validation instead);
+    - ``face_boxes``: per-polygon UV bounding boxes
+      ``[u_min, v_min, u_max, v_max]`` (faces without a layer: none);
+    - ``coordinates_sha256``: deterministic digest of the coordinate
+      list (same geometry and method reproduce the same digest across
+      processes), or ``None`` without an active layer.
+    """
+    if obj.type != "MESH" or obj.data.uv_layers.active is None:
+        return {
+            "uv_layers": uv_layer_names(obj),
+            "active_uv_layer": None,
+            "loop_count": 0,
+            "coordinates": [],
+            "face_boxes": [],
+            "coordinates_sha256": None,
+        }
+
+    layer = obj.data.uv_layers.active
+    coordinates = [[float(item.uv[0]), float(item.uv[1])] for item in layer.data]
+    face_boxes = []
+    for polygon in obj.data.polygons:
+        loop_us = [coordinates[index][0] for index in polygon.loop_indices]
+        loop_vs = [coordinates[index][1] for index in polygon.loop_indices]
+        face_boxes.append(
+            [min(loop_us), min(loop_vs), max(loop_us), max(loop_vs)]
+        )
+    # repr() is deterministic for the same float bits (shortest
+    # round-trip representation); the digest pins the coordinate set
+    # without putting floats on the wire.
+    digest = hashlib.sha256(repr(coordinates).encode("utf-8")).hexdigest()
+    return {
+        "uv_layers": uv_layer_names(obj),
+        "active_uv_layer": layer.name,
+        "loop_count": len(coordinates),
+        "coordinates": coordinates,
+        "face_boxes": face_boxes,
+        "coordinates_sha256": digest,
+    }
+
+
+def validate_uv_data(data):
+    """Validates collected UV data (LM-020 requirement 2).
+
+    Reports, for the active layer:
+
+    - ``in_range``: whether every loop coordinate lies in [0, 1] within
+      ``UV_RANGE_EPSILON`` (``None`` without an active layer);
+    - ``out_of_range_loops``: loops outside that range or non-finite;
+    - ``overlapping_face_pairs`` / ``overlap_examples``: face UV
+      bounding boxes whose intersection exceeds ``UV_OVERLAP_EPSILON``
+      in both axes (positive area). Examples are capped at
+      ``UV_OVERLAP_EXAMPLE_LIMIT``; the total count is exact.
+    - ``bounds``: min/max over finite coordinates, or ``None``.
+    """
+    coordinates = data["coordinates"]
+    active = data["active_uv_layer"] is not None
+
+    finite = [
+        (u, v)
+        for (u, v) in coordinates
+        if math.isfinite(u) and math.isfinite(v)
+    ]
+    out_of_range = 0
+    for (u, v) in coordinates:
+        if not (math.isfinite(u) and math.isfinite(v)):
+            out_of_range += 1
+        elif (
+            u < -UV_RANGE_EPSILON
+            or u > 1.0 + UV_RANGE_EPSILON
+            or v < -UV_RANGE_EPSILON
+            or v > 1.0 + UV_RANGE_EPSILON
+        ):
+            out_of_range += 1
+
+    boxes = data["face_boxes"]
+    pairs = []
+    for i in range(len(boxes)):
+        for j in range(i + 1, len(boxes)):
+            a = boxes[i]
+            b = boxes[j]
+            width = min(a[2], b[2]) - max(a[0], b[0])
+            height = min(a[3], b[3]) - max(a[1], b[1])
+            if width > UV_OVERLAP_EPSILON and height > UV_OVERLAP_EPSILON:
+                pairs.append({"face_a": i, "face_b": j, "area": width * height})
+
+    bounds = None
+    if finite:
+        bounds = {
+            "u_min": min(uv[0] for uv in finite),
+            "u_max": max(uv[0] for uv in finite),
+            "v_min": min(uv[1] for uv in finite),
+            "v_max": max(uv[1] for uv in finite),
+        }
+    return {
+        "in_range": (out_of_range == 0) if active else None,
+        "out_of_range_loops": out_of_range,
+        "overlapping_face_pairs": len(pairs),
+        "overlap_examples": pairs[:UV_OVERLAP_EXAMPLE_LIMIT],
+        "bounds": bounds,
+    }
+
+
+def uv_result_fields(data, validation):
+    """The shared protocol fields of the two UV operation results."""
+    return {
+        "uv_layers": data["uv_layers"],
+        "active_uv_layer": data["active_uv_layer"],
+        "loop_count": data["loop_count"],
+        "coordinates_sha256": data["coordinates_sha256"],
+        "validation": validation,
+    }
+
+
+def handle_mesh_uv_unwrap(payload):
+    """Generates UVs for one tracked mesh object with the documented
+    initial method (LM-020) and saves the scene.
+
+    The result records the UV layer assignment (all layer names), the
+    active layer, the loop count, a deterministic coordinate digest and
+    the post-unwrap validation summary (in-range / out-of-range /
+    overlapping face pairs), so a generated UV set is checked at
+    creation time. The scene file is saved only after the unwrap and
+    every validation succeeded.
+    """
+    require_payload(payload)
+    reject_unknown_keys(payload, ("scene_path", "object_id"))
+    scene_path = require_scene_path(payload)
+    object_id = require_object_id(payload, "object_id")
+
+    scene_loaded = load_scene(scene_path)
+    obj = require_object(payload, "object_id")
+    if obj.type != "MESH":
+        raise InvalidInputError(
+            "mesh.uv_unwrap requires a mesh object, '%s' is %s" % (object_id, obj.type)
+        )
+
+    unwrap_mesh_uv(obj)
+    data = collect_uv_data(obj)
+    validation = validate_uv_data(data)
+
+    save_scene(scene_path)
+    result = {
+        "operation": "mesh.uv_unwrap",
+        "scene_path": scene_path,
+        "scene_loaded": scene_loaded,
+        "object_id": object_id,
+    }
+    result.update(uv_result_fields(data, validation))
+    result["saved"] = True
+    return result
+
+
+def handle_mesh_uv_validate(payload):
+    """Validates the UV assignment of one tracked mesh object (LM-020).
+
+    Read-only, like ``mesh.inspect``: the accepted revision is never
+    written. Reports UV presence, the layer assignment and validation of
+    the active layer (missing coordinates, out-of-range loops,
+    overlapping face pairs).
+    """
+    require_payload(payload)
+    reject_unknown_keys(payload, ("scene_path", "object_id"))
+    scene_path = require_scene_path(payload)
+    object_id = require_object_id(payload, "object_id")
+
+    scene_loaded = load_scene(scene_path)
+    obj = require_object(payload, "object_id")
+    if obj.type != "MESH":
+        raise InvalidInputError(
+            "mesh.uv_validate requires a mesh object, '%s' is %s" % (object_id, obj.type)
+        )
+
+    data = collect_uv_data(obj)
+    validation = validate_uv_data(data)
+    result = {
+        "operation": "mesh.uv_validate",
+        "scene_path": scene_path,
+        "scene_loaded": scene_loaded,
+        "object_id": object_id,
+        "has_uv_layer": data["active_uv_layer"] is not None,
+    }
+    result.update(uv_result_fields(data, validation))
+    result["saved"] = False
+    return result
 
 
 def dispatch(operation, payload):
@@ -1829,6 +2126,10 @@ def dispatch(operation, payload):
         return handle_view_render(payload)
     if operation == "material.assign":
         return handle_material_assign(payload)
+    if operation == "mesh.uv_unwrap":
+        return handle_mesh_uv_unwrap(payload)
+    if operation == "mesh.uv_validate":
+        return handle_mesh_uv_validate(payload)
     # Unreachable: main() validates the operation against SUPPORTED_OPERATIONS.
     raise ValueError("unreachable operation %r" % (operation,))
 

@@ -90,6 +90,12 @@ pub const OP_VIEW_RENDER: &str = "view.render";
 /// Bridge operation name: assign a material intent to a tracked mesh
 /// object (LM-019 material realization; DESIGN.md 9.1).
 pub const OP_MATERIAL_ASSIGN: &str = "material.assign";
+/// Bridge operation name: generate UVs for one tracked mesh object with
+/// the documented initial method (LM-020; DESIGN.md 9.1; docs/uv.md).
+pub const OP_UV_UNWRAP: &str = "mesh.uv_unwrap";
+/// Bridge operation name: validate the UV assignment of one tracked mesh
+/// object (read-only; LM-020; docs/uv.md).
+pub const OP_UV_VALIDATE: &str = "mesh.uv_validate";
 /// Upper bound on render dimensions in pixels, mirrored by the bridge
 /// (LM-009).
 pub const MAX_DIMENSION_PX: u32 = 16_384;
@@ -698,6 +704,53 @@ pub fn inspect_request(
     ))
 }
 
+/// Builds a validated `mesh.uv_unwrap` request (LM-020; DESIGN.md 9.1;
+/// docs/uv.md).
+///
+/// The unwrap method and its parameters are fixed by the operation
+/// contract (documented in `docs/uv.md` and pinned by the bridge): there
+/// are no per-call knobs, so repeated unwraps of the same geometry
+/// reproduce the same UV coordinates.
+///
+/// # Errors
+///
+/// [`ContractError::InvalidInput`] when the scene path is not absolute —
+/// before any job is spawned.
+pub fn uv_unwrap_request(
+    scene_path: &Path,
+    object_id: &ObjectId,
+) -> Result<BridgeRequest, ContractError> {
+    let scene = scene_path_string(scene_path)?;
+    Ok(BridgeRequest::new(
+        OP_UV_UNWRAP,
+        Some(json!({
+            "scene_path": scene,
+            "object_id": object_id.as_str(),
+        })),
+    ))
+}
+
+/// Builds a validated `mesh.uv_validate` request (LM-020; read-only UV
+/// validation — docs/uv.md).
+///
+/// # Errors
+///
+/// [`ContractError::InvalidInput`] when the scene path is not absolute —
+/// before any job is spawned.
+pub fn uv_validate_request(
+    scene_path: &Path,
+    object_id: &ObjectId,
+) -> Result<BridgeRequest, ContractError> {
+    let scene = scene_path_string(scene_path)?;
+    Ok(BridgeRequest::new(
+        OP_UV_VALIDATE,
+        Some(json!({
+            "scene_path": scene,
+            "object_id": object_id.as_str(),
+        })),
+    ))
+}
+
 /// Lower-case wire token for a [`RenderView`] (the bridge view
 /// vocabulary; exactly the seven core variants — LM-009).
 /// The lower-case wire token of a view (also used as the inspection image
@@ -896,6 +949,13 @@ fn resolved_texture_json(
 /// exhaustive report of every problem; no job runs and the scene is never
 /// touched.
 ///
+/// `require_uvs` is caller policy (LM-020): when true and the intent
+/// carries image references, the bridge fails the request *before any
+/// mutation* if the target object has no UV layer (a requested texture
+/// deliverable requires UV coordinates). The default (false) keeps the
+/// LM-019 permissive behavior: the material is assigned and the
+/// missing-UV gap is recorded in the result.
+///
 /// # Errors
 ///
 /// [`ContractError::InvalidField`] for a non-absolute scene path, an
@@ -908,6 +968,7 @@ pub fn material_assign_request(
     object_id: &ObjectId,
     material_id: &MaterialId,
     intent: &MaterialIntent,
+    require_uvs: bool,
 ) -> Result<BridgeRequest, ContractError> {
     let scene = scene_path_string(scene_path)?;
     intent.validate()?;
@@ -935,6 +996,7 @@ pub fn material_assign_request(
                 "roughness_image": roughness_image,
                 "normal_image": normal_image,
             },
+            "require_uvs": require_uvs,
         })),
     ))
 }
@@ -1221,6 +1283,9 @@ pub struct ObjectRecord {
     pub transform: BridgeTransform,
     /// Mesh vertex count (0 for non-mesh objects).
     pub vertex_count: u64,
+    /// Sorted names of every UV layer on the mesh (LM-020 tracking;
+    /// empty for non-mesh objects and for meshes without UV layers).
+    pub uv_layers: Vec<String>,
 }
 
 impl ObjectRecord {
@@ -1542,6 +1607,9 @@ pub struct MaterialAssignResult {
     /// Whether the object's mesh carries a UV map (image textures need
     /// one to be sampleable).
     pub has_uv_map: bool,
+    /// Caller policy echoed back (LM-020): whether this request
+    /// required UV coordinates for a texture deliverable.
+    pub require_uvs: bool,
     /// Images linked into the material's shader graph.
     pub images: Vec<AssignedImageRecord>,
     /// Features of the intent this realization does not cover (LM-019
@@ -1739,6 +1807,137 @@ pub fn material_assign_result(
     response: &BridgeResponse,
 ) -> Result<MaterialAssignResult, ContractError> {
     parse_result(response, OP_MATERIAL_ASSIGN)
+}
+
+// ---------------------------------------------------------------------------
+// UV operations (LM-020; DESIGN.md 9.1; docs/uv.md)
+// ---------------------------------------------------------------------------
+
+/// One overlapping face pair reported by UV validation (LM-020).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UvOverlapExample {
+    /// Index of the first face (polygon order).
+    pub face_a: usize,
+    /// Index of the second face (polygon order, always after `face_a`).
+    pub face_b: usize,
+    /// Area of the intersection of the two faces' UV bounding boxes.
+    pub area: f64,
+}
+
+/// Coordinate bounds of the active UV layer (LM-020).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UvBounds {
+    /// Minimum finite u coordinate.
+    pub u_min: f64,
+    /// Maximum finite u coordinate.
+    pub u_max: f64,
+    /// Minimum finite v coordinate.
+    pub v_min: f64,
+    /// Maximum finite v coordinate.
+    pub v_max: f64,
+}
+
+/// Validation summary of a UV assignment (LM-020 requirement 2).
+///
+/// Overlap detection is conservative: it compares per-face UV bounding
+/// boxes, so it can report overlap for faces whose triangles do not
+/// actually overlap, never the reverse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UvValidationSummary {
+    /// Whether every loop coordinate lies in `[0, 1]` (within the
+    /// bridge's epsilon); `None` when the mesh has no active UV layer.
+    pub in_range: Option<bool>,
+    /// Loops outside `[0, 1]` beyond the epsilon, or non-finite.
+    pub out_of_range_loops: usize,
+    /// Total number of overlapping face pairs (exact).
+    pub overlapping_face_pairs: usize,
+    /// Up to 16 overlapping pairs with their face indices and overlap
+    /// area (the total count above is always exact).
+    pub overlap_examples: Vec<UvOverlapExample>,
+    /// Bounds over the finite coordinates of the active layer, or
+    /// `None` without one.
+    pub bounds: Option<UvBounds>,
+}
+
+/// Typed result of `mesh.uv_unwrap` (LM-020).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UvUnwrapResult {
+    /// Operation echo (`mesh.uv_unwrap`).
+    pub operation: String,
+    /// The staged scene path that was updated.
+    pub scene_path: String,
+    /// Whether an existing file was opened (false = cleared empty scene;
+    /// the object cannot exist then and the operation errors before
+    /// saving).
+    pub scene_loaded: bool,
+    /// Stable id of the unwrapped object.
+    pub object_id: String,
+    /// Sorted names of every UV layer after the unwrap (tracking).
+    pub uv_layers: Vec<String>,
+    /// Name of the active UV layer after the unwrap.
+    pub active_uv_layer: Option<String>,
+    /// Loops in the active UV layer.
+    pub loop_count: usize,
+    /// Deterministic SHA-256 digest of the loop coordinates: the same
+    /// geometry unwrapped with the documented method reproduces the
+    /// same digest across processes.
+    pub coordinates_sha256: Option<String>,
+    /// Post-unwrap validation summary (the generated UV set is checked
+    /// at creation time).
+    pub validation: UvValidationSummary,
+    /// Whether the accepted revision was saved (always true on success).
+    pub saved: bool,
+}
+
+/// Typed result of `mesh.uv_validate` (LM-020).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UvValidateResult {
+    /// Operation echo (`mesh.uv_validate`).
+    pub operation: String,
+    /// The staged scene path that was validated (never written).
+    pub scene_path: String,
+    /// Whether an existing file was opened (false = cleared empty scene;
+    /// the object cannot exist then and the operation errors).
+    pub scene_loaded: bool,
+    /// Stable id of the validated object.
+    pub object_id: String,
+    /// Whether the mesh carries any UV layer.
+    pub has_uv_layer: bool,
+    /// Sorted names of every UV layer (tracking).
+    pub uv_layers: Vec<String>,
+    /// Name of the active UV layer, or `None` without one.
+    pub active_uv_layer: Option<String>,
+    /// Loops in the active UV layer (0 without one).
+    pub loop_count: usize,
+    /// Deterministic SHA-256 digest of the loop coordinates, or `None`
+    /// without an active layer.
+    pub coordinates_sha256: Option<String>,
+    /// Validation summary of the active layer.
+    pub validation: UvValidationSummary,
+    /// Always false: validate is read-only, like `mesh.inspect`.
+    pub saved: bool,
+}
+
+/// Parses a `mesh.uv_unwrap` result.
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response carries no result,
+/// the operation echo does not match, or the document does not match the
+/// typed schema.
+pub fn uv_unwrap_result(response: &BridgeResponse) -> Result<UvUnwrapResult, ContractError> {
+    parse_result(response, OP_UV_UNWRAP)
+}
+
+/// Parses a `mesh.uv_validate` result.
+///
+/// # Errors
+///
+/// [`ContractError::BackendFailure`] when the response carries no result,
+/// the operation echo does not match, or the document does not match the
+/// typed schema.
+pub fn uv_validate_result(response: &BridgeResponse) -> Result<UvValidateResult, ContractError> {
+    parse_result(response, OP_UV_VALIDATE)
 }
 
 // ---------------------------------------------------------------------------
@@ -2346,7 +2545,8 @@ mod tests {
                     "rotation_radians": [0.0, std::f64::consts::FRAC_PI_2, 0.0],
                     "scale": 2.0
                 },
-                "vertex_count": 64
+                "vertex_count": 64,
+                "uv_layers": ["UVMap"]
             }],
             "saved": false
         })
@@ -2375,6 +2575,8 @@ mod tests {
         assert!(!record.has_id(&object_id("other")));
         assert_eq!(record.object_type, "MESH");
         assert_eq!(record.vertex_count, 64);
+        // LM-020: UV layer assignment tracking on the describe record.
+        assert_eq!(record.uv_layers, vec!["UVMap".to_owned()]);
         let transform = record.transform.to_transform().unwrap();
         assert_eq!(
             transform.translation,
@@ -2615,6 +2817,143 @@ mod tests {
         );
         // The primitive create parser must not swallow fixture results.
         assert!(create_result(&fixture).is_err());
+    }
+
+    #[test]
+    fn uv_request_builders_validate_before_spawning() {
+        let id = object_id("plane");
+        let scene = scene();
+
+        let request = uv_unwrap_request(&scene, &id).unwrap();
+        assert_eq!(request.operation, OP_UV_UNWRAP);
+        let payload = request.payload.unwrap();
+        assert_eq!(payload["object_id"], "plane");
+        assert_eq!(payload["scene_path"], "/tmp/lm007-unit/scene.blend");
+
+        let request = uv_validate_request(&scene, &id).unwrap();
+        assert_eq!(request.operation, OP_UV_VALIDATE);
+        let payload = request.payload.unwrap();
+        assert_eq!(payload["object_id"], "plane");
+        assert_eq!(payload["scene_path"], "/tmp/lm007-unit/scene.blend");
+
+        // Non-absolute scene paths are refused before any job spawns.
+        let relative = PathBuf::from("relative.blend");
+        assert_eq!(
+            uv_unwrap_request(&relative, &id).unwrap_err().category(),
+            ErrorCategory::InvalidInput
+        );
+        assert_eq!(
+            uv_validate_request(&relative, &id).unwrap_err().category(),
+            ErrorCategory::InvalidInput
+        );
+    }
+
+    #[test]
+    fn uv_results_parse_typed_documents() {
+        // A successful unwrap: layer tracking, digest, clean validation.
+        let unwrap = response_with(json!({
+            "operation": "mesh.uv_unwrap",
+            "scene_path": "/tmp/lm020-unit/scene.blend",
+            "scene_loaded": true,
+            "object_id": "cube-1",
+            "uv_layers": ["UVMap"],
+            "active_uv_layer": "UVMap",
+            "loop_count": 24,
+            "coordinates_sha256": "abc123",
+            "validation": {
+                "in_range": true,
+                "out_of_range_loops": 0,
+                "overlapping_face_pairs": 0,
+                "overlap_examples": [],
+                "bounds": {"u_min": 0.0, "u_max": 1.0, "v_min": 0.0, "v_max": 1.0}
+            },
+            "saved": true
+        }));
+        let parsed = uv_unwrap_result(&unwrap).unwrap();
+        assert_eq!(parsed.operation, OP_UV_UNWRAP);
+        assert_eq!(parsed.uv_layers, vec!["UVMap".to_owned()]);
+        assert_eq!(parsed.active_uv_layer.as_deref(), Some("UVMap"));
+        assert_eq!(parsed.loop_count, 24);
+        assert_eq!(parsed.coordinates_sha256.as_deref(), Some("abc123"));
+        assert_eq!(parsed.validation.in_range, Some(true));
+        assert_eq!(parsed.validation.out_of_range_loops, 0);
+        assert_eq!(parsed.validation.overlapping_face_pairs, 0);
+        assert!(parsed.validation.bounds.is_some());
+        assert!(parsed.saved, "a successful unwrap saves the revision");
+
+        // A validate result on a UV-less mesh: null layer fields, saved
+        // always false (read-only).
+        let validate = response_with(json!({
+            "operation": "mesh.uv_validate",
+            "scene_path": "/tmp/lm020-unit/scene.blend",
+            "scene_loaded": true,
+            "object_id": "plane-1",
+            "has_uv_layer": false,
+            "uv_layers": [],
+            "active_uv_layer": null,
+            "loop_count": 0,
+            "coordinates_sha256": null,
+            "validation": {
+                "in_range": null,
+                "out_of_range_loops": 0,
+                "overlapping_face_pairs": 0,
+                "overlap_examples": [],
+                "bounds": null
+            },
+            "saved": false
+        }));
+        let parsed = uv_validate_result(&validate).unwrap();
+        assert_eq!(parsed.operation, OP_UV_VALIDATE);
+        assert!(!parsed.has_uv_layer);
+        assert!(parsed.uv_layers.is_empty());
+        assert!(parsed.active_uv_layer.is_none());
+        assert!(parsed.coordinates_sha256.is_none());
+        assert_eq!(parsed.validation.in_range, None);
+        assert!(parsed.validation.bounds.is_none());
+        assert!(!parsed.saved, "validate must never save");
+
+        // An overlapping/unwrapped result: overlap examples parse.
+        let overlap = response_with(json!({
+            "operation": "mesh.uv_validate",
+            "scene_path": "/tmp/lm020-unit/scene.blend",
+            "scene_loaded": true,
+            "object_id": "plane-1",
+            "has_uv_layer": true,
+            "uv_layers": ["UVMap"],
+            "active_uv_layer": "UVMap",
+            "loop_count": 4,
+            "coordinates_sha256": "def456",
+            "validation": {
+                "in_range": false,
+                "out_of_range_loops": 1,
+                "overlapping_face_pairs": 1,
+                "overlap_examples": [{"face_a": 0, "face_b": 1, "area": 0.25}],
+                "bounds": {"u_min": -0.5, "u_max": 1.5, "v_min": 0.0, "v_max": 1.0}
+            },
+            "saved": false
+        }));
+        let parsed = uv_validate_result(&overlap).unwrap();
+        assert_eq!(parsed.validation.in_range, Some(false));
+        assert_eq!(parsed.validation.out_of_range_loops, 1);
+        assert_eq!(parsed.validation.overlapping_face_pairs, 1);
+        assert_eq!(parsed.validation.overlap_examples.len(), 1);
+        assert_eq!(parsed.validation.overlap_examples[0].face_a, 0);
+        assert_eq!(parsed.validation.overlap_examples[0].face_b, 1);
+        assert!((parsed.validation.overlap_examples[0].area - 0.25).abs() < 1e-12);
+
+        // Wrong operation echoes are rejected by both parsers.
+        let wrong = response_with(json!({
+            "operation": "mesh.inspect", "scene_path": "/x", "object_id": "c",
+            "measurements": {}, "saved": false
+        }));
+        assert_eq!(
+            uv_unwrap_result(&wrong).unwrap_err().category(),
+            ErrorCategory::BackendFailure
+        );
+        assert_eq!(
+            uv_validate_result(&wrong).unwrap_err().category(),
+            ErrorCategory::BackendFailure
+        );
     }
 
     fn closed_cube_measurements() -> GeometryMeasurements {
@@ -3269,6 +3608,7 @@ mod tests {
             &object_id("cube-1"),
             &material_id("steel"),
             &intent,
+            false,
         )
         .expect("clean report builds");
         assert_eq!(request.operation, OP_MATERIAL_ASSIGN);
@@ -3276,6 +3616,7 @@ mod tests {
         assert_eq!(payload["scene_path"], "/tmp/lm007-unit/scene.blend");
         assert_eq!(payload["object_id"], "cube-1");
         assert_eq!(payload["material_id"], "steel");
+        assert_eq!(payload["require_uvs"], json!(false));
 
         let intent_payload = &payload["intent"];
         assert_eq!(intent_payload["base_color"], json!([0.8, 0.2, 0.1, 1.0]));
@@ -3330,6 +3671,7 @@ mod tests {
             &object_id("cube-1"),
             &material_id("steel"),
             &intent,
+            false,
         )
         .unwrap_err();
         assert_eq!(error.category(), ErrorCategory::InvalidInput);
@@ -3360,6 +3702,7 @@ mod tests {
             &object,
             &material,
             &broken,
+            false,
         )
         .unwrap_err();
         assert_eq!(error.category(), ErrorCategory::InvalidInput);
@@ -3376,6 +3719,7 @@ mod tests {
                 &object,
                 &material,
                 &nonfinite,
+                false,
             )
             .is_err()
         );
@@ -3395,6 +3739,7 @@ mod tests {
             &object,
             &material,
             &unsafe_intent,
+            false,
         )
         .unwrap_err();
         assert_eq!(error.category(), ErrorCategory::InvalidInput);
@@ -3407,6 +3752,7 @@ mod tests {
             &object,
             &material,
             &MaterialIntent::try_new([0.5; 4], 0.5, 0.5).expect("valid intent"),
+            false,
         )
         .unwrap_err();
         assert_eq!(error.category(), ErrorCategory::InvalidInput);

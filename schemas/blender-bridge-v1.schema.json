@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "blender-bridge-v1.schema.json",
   "title": "LibreModeler Blender bridge protocol v1",
-  "description": "Versioned external contract for the LibreModeler <-> Blender bridge (DESIGN.md 7, 13.2; LM-006 launcher, LM-007 operations, LM-009 view rendering, LM-016 hard-surface operations, LM-019 material realization). The Python bridge (adapters/blender/lm_bridge.py) is the authoritative runtime validator; this schema documents and pins the same contract so clients can validate requests and responses offline. Units are meters (_m) and radians throughout, in Blender's native right-handed Z-up frame, which is the LibreModeler canonical frame. Object identity is the lm_object_id custom property, addressed by object-id tokens (never display names); material identity is the lm_material_id custom property. Every scene operation takes an absolute staged scene_path; successful mutations save back to it, rejected requests never touch it.",
+  "description": "Versioned external contract for the LibreModeler <-> Blender bridge (DESIGN.md 7, 13.2; LM-006 launcher, LM-007 operations, LM-009 view rendering, LM-016 hard-surface operations, LM-019 material realization, LM-020 UV validation). The Python bridge (adapters/blender/lm_bridge.py) is the authoritative runtime validator; this schema documents and pins the same contract so clients can validate requests and responses offline. Units are meters (_m) and radians throughout, in Blender's native right-handed Z-up frame, which is the LibreModeler canonical frame. Object identity is the lm_object_id custom property, addressed by object-id tokens (never display names); material identity is the lm_material_id custom property. Every scene operation takes an absolute staged scene_path; successful mutations save back to it, rejected requests never touch it.",
   "type": "object",
   "required": [
     "protocol_version",
@@ -39,7 +39,9 @@
         "mesh.array",
         "object.apply_modifiers",
         "view.render",
-        "material.assign"
+        "material.assign",
+        "mesh.uv_unwrap",
+        "mesh.uv_validate"
       ]
     },
     "payload": {
@@ -414,6 +416,50 @@
         "properties": {
           "payload": {
             "$ref": "#/$defs/payloadMaterialAssign"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.uv_unwrap"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadUvUnwrap"
+          }
+        },
+        "required": [
+          "payload"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "mesh.uv_validate"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/payloadUvValidate"
           }
         },
         "required": [
@@ -986,6 +1032,44 @@
         },
         "intent": {
           "$ref": "#/$defs/materialIntent"
+        },
+        "require_uvs": {
+          "description": "Caller policy (LM-020): when true and the intent carries image references, the object must already have a UV layer or the request fails with a structured invalid_input error before any mutation (a requested texture deliverable requires UV coordinates). Default false keeps the LM-019 permissive behavior: the material is assigned and the missing-UV gap is recorded in the result.",
+          "type": "boolean"
+        }
+      }
+    },
+    "payloadUvUnwrap": {
+      "description": "Generates UVs for one tracked mesh object with the documented initial method (LM-020; DESIGN.md 9.1; docs/uv.md): bpy.ops.uv.smart_project with fixed parameters (angle limit ~66 degrees, island margin 0.02), verified deterministic across processes against Blender 5.3.0. Creates the UV layer that UV-less meshes need and updates the existing active layer otherwise. The method and its parameters are part of the operation contract, not per-call knobs. The scene is saved only after the unwrap and validation succeeded; the result records the layer assignment, a deterministic coordinate digest and the post-unwrap validation summary.",
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
+        }
+      }
+    },
+    "payloadUvValidate": {
+      "description": "Read-only validation of the UV assignment of one tracked mesh object (LM-020; docs/uv.md). Never writes the staged scene: the response's saved field is always false. Reports UV presence, the layer assignment and validation of the active layer: out-of-range loops (coordinates outside [0, 1] beyond a 1e-9 epsilon, non-finite coordinates counted) and overlapping face pairs (face UV bounding boxes intersecting with positive area beyond a 1e-9 epsilon; examples capped at 16, total count exact).",
+      "type": "object",
+      "required": [
+        "scene_path",
+        "object_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scene_path": {
+          "$ref": "#/$defs/scenePath"
+        },
+        "object_id": {
+          "$ref": "#/$defs/token"
         }
       }
     },
@@ -1038,7 +1122,9 @@
                 "mesh.array",
                 "object.apply_modifiers",
                 "view.render",
-                "material.assign"
+                "material.assign",
+                "mesh.uv_unwrap",
+                "mesh.uv_validate"
               ]
             }
           }

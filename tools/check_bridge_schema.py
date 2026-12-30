@@ -303,6 +303,41 @@ VALID = [
             },
         ),
     ),
+    (
+        "mesh.uv_unwrap (LM-020 documented initial method)",
+        req(
+            "mesh.uv_unwrap",
+            {"scene_path": SCENE, "object_id": "cube-1"},
+        ),
+    ),
+    (
+        "mesh.uv_validate (read-only UV validation)",
+        req(
+            "mesh.uv_validate",
+            {"scene_path": SCENE, "object_id": "plane-1"},
+        ),
+    ),
+    (
+        "material.assign (require_uvs true: texture deliverable needs UVs)",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "painted-steel",
+                "intent": {
+                    "base_color": [1.0, 1.0, 1.0, 1.0],
+                    "roughness": 0.0,
+                    "metallic": 1.0,
+                    "base_color_image": {
+                        "path": "/tmp/lm007-schema/textures/albedo.png",
+                        "color_space": "srgb",
+                    },
+                },
+                "require_uvs": True,
+            },
+        ),
+    ),
 ]
 
 INVALID = [
@@ -819,6 +854,49 @@ INVALID = [
             },
         ),
     ),
+    (
+        "mesh.uv_unwrap without object_id",
+        req("mesh.uv_unwrap", {"scene_path": SCENE}),
+    ),
+    (
+        "mesh.uv_unwrap unknown payload field (method is not a knob)",
+        req(
+            "mesh.uv_unwrap",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "method": "cube_project",
+            },
+        ),
+    ),
+    (
+        "mesh.uv_validate unknown payload field",
+        req(
+            "mesh.uv_validate",
+            {
+                "scene_path": SCENE,
+                "object_id": "plane-1",
+                "angle_limit": 1.15253,
+            },
+        ),
+    ),
+    (
+        "material.assign require_uvs not a boolean",
+        req(
+            "material.assign",
+            {
+                "scene_path": SCENE,
+                "object_id": "cube-1",
+                "material_id": "steel",
+                "intent": {
+                    "base_color": [0.5, 0.5, 0.5, 1.0],
+                    "roughness": 0.5,
+                    "metallic": 0.5,
+                },
+                "require_uvs": "yes",
+            },
+        ),
+    ),
 ]
 
 failures = 0
@@ -996,6 +1074,7 @@ material_response = {
         "material_id": "painted-steel",
         "material_name": "painted-steel",
         "has_uv_map": True,
+        "require_uvs": False,
         "images": [
             {
                 "role": "base_color",
@@ -1017,6 +1096,61 @@ material_response = {
             "(material realized opaque)"
         ],
         "saved": True,
+    },
+}
+uv_unwrap_response = {
+    "protocol_version": 1,
+    "request_id": "req-8",
+    "status": "ok",
+    # LM-020 unwrap result: the UV layer assignment (all layer names +
+    # the active layer), the loop count, a deterministic coordinate
+    # digest (same geometry + method reproduce the same digest across
+    # processes), and the post-unwrap validation summary. saved is true
+    # on success.
+    "result": {
+        "operation": "mesh.uv_unwrap",
+        "scene_path": SCENE,
+        "scene_loaded": True,
+        "object_id": "cube-1",
+        "uv_layers": ["UVMap"],
+        "active_uv_layer": "UVMap",
+        "loop_count": 24,
+        "coordinates_sha256": "6471b3be" + "0" * 56,
+        "validation": {
+            "in_range": True,
+            "out_of_range_loops": 0,
+            "overlapping_face_pairs": 0,
+            "overlap_examples": [],
+            "bounds": {"u_min": 0.0, "u_max": 1.0, "v_min": 0.0, "v_max": 1.0},
+        },
+        "saved": True,
+    },
+}
+uv_validate_response = {
+    "protocol_version": 1,
+    "request_id": "req-9",
+    "status": "ok",
+    # LM-020 validate result on a mesh without a UV layer: presence is
+    # false, the layer-dependent fields are null/empty, and saved is
+    # always false (read-only, like mesh.inspect).
+    "result": {
+        "operation": "mesh.uv_validate",
+        "scene_path": SCENE,
+        "scene_loaded": True,
+        "object_id": "plane-1",
+        "has_uv_layer": False,
+        "uv_layers": [],
+        "active_uv_layer": None,
+        "loop_count": 0,
+        "coordinates_sha256": None,
+        "validation": {
+            "in_range": None,
+            "out_of_range_loops": 0,
+            "overlapping_face_pairs": 0,
+            "overlap_examples": [],
+            "bounds": None,
+        },
+        "saved": False,
     },
 }
 capability_gap_response = {
@@ -1043,6 +1177,8 @@ for label, response, should_pass in [
     ("view.render ok response", render_response, True),
     ("boolean ok response", boolean_response, True),
     ("material.assign ok response", material_response, True),
+    ("mesh.uv_unwrap ok response", uv_unwrap_response, True),
+    ("mesh.uv_validate ok response", uv_validate_response, True),
     ("error response", error_response, True),
     ("numerical_failure response", numerical_failure_response, True),
     ("capability_gap response", capability_gap_response, True),
