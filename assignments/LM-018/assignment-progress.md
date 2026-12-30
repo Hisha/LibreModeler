@@ -1,6 +1,6 @@
 # LM-018 — Progress
 
-**Status** In progress
+**Status** Complete (implementation `3e172cb`, CI run 52657122020 green)
 
 ## Plan
 
@@ -222,6 +222,8 @@ All gates run under `timeout --kill-after=5s 580s`; evidence logs in
   `05-test-workspace.log`).
 - `python3 tools/verify_assignment_pack.py` — pack valid (exit=0,
   `07-pack-verify.log`).
+- CI for implementation commit `3e172cb`: run 52657122020 green (Rust
+  checks on Ubuntu, 38 s; confirmed with `gh run view`).
 
 **Re-run note:** `cargo clippy --fix` (mechanical lints: needless borrows,
 collapsible `if`) and a manual `&PathBuf`→`&Path` change touched the new
@@ -249,6 +251,11 @@ See "Design decisions" above. Published limitations (in the reports and
 ## Handoff
 
 Read `assignment.md`, `DESIGN.md` 10.4/14/15-M3/16 and this register. All
-implementation, tests, docs and local gates are complete and green; the
-remaining steps are the two-commit close-out (implementation commit → push →
-CI → register-only commit citing the CI run id → push) and the final report.
+requirements, scope boundaries, acceptance criteria and verification gates
+are complete with evidence (see the requirement register above and
+`evidence/`). Implementation commit `3e172cb` ("LM-018: benchmark unseen
+hard-surface tasks"); CI run 52657122020 green (Rust checks on Ubuntu,
+38 s; the run annotation is a pre-existing non-fatal Node.js 20
+deprecation warning for `actions/checkout@v4`). This register-only commit
+closes the assignment. Next eligible assignment: the one ordered after
+LM-018 in the assignment pack.
