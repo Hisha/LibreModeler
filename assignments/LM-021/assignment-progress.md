@@ -1,6 +1,6 @@
 # LM-021 — Progress
 
-**Status** Implementation complete — CI run 52753427896 green; register close-out pending
+**Status** Complete (implementation `db1ebd4`, CI run 52753427896 green; register close-out `0ca868a`, CI run 52753630032 green)
 
 ## Plan
 
@@ -207,7 +207,7 @@ Design decisions (routine, within the design):
 | LM021-V3 | Verification | `cargo test --workspace` | evidence log with `exit=N`; 0 failed | exit=0; 0 failed | exit=0; 619 passed / 0 failed (baseline 605 + 14 new) | `10-workspace-tests.log` | PASS |
 | LM021-V4 | Verification | Targeted tests: core asset_delivery suite, backends `export_real` suite, bridge schema check, bridge `py_compile` | evidence logs with `exit=N` | all green | core 7/7; export_real 4/4 on Blender 5.3.0; schema battery PASSED; py_compile OK | `17-core-asset-delivery.log`, `14-export-real-final.log`, `12-schema-battery.log`, `16-bridge-pycompile.log` | PASS |
 | LM021-V5 | Verification | Assignment pack verify (`tools/verify_assignment_pack.py`) | evidence log with `exit=N` | exit=0 | exit=0; 34 assignments, ordered dependencies, design checksum valid | `13-assignment-pack.log` | PASS |
-| LM021-V6 | Verification | CI green for implementation commit and register close-out commit | `gh run watch`/`gh run view`; evidence log citing run ids | both commits CI-green | Implementation commit `db1ebd4`: run 52753427896 success (Rust checks Ubuntu, 47 s, all steps green; `gh run view` conclusion=success; `evidence/18-ci.log`). Register close-out commit: pushed with this file; its run is appended to `18-ci.log` after completion (a commit cannot cite its own run id) | `18-ci.log` | PENDING |
+| LM021-V6 | Verification | CI green for implementation commit and register close-out commit | `gh run watch`/`gh run view`; evidence log citing run ids | both commits CI-green | Implementation commit `db1ebd4`: run 52753427896 success (Rust checks Ubuntu, 47 s, all steps green; `gh run view` conclusion=success). Register close-out commit `0ca868a`: run 52753630032 success (conclusion=success; appended to `evidence/18-ci.log` after completion — a commit cannot cite its own run id). Both `gh run watch --exit-status` clean | `18-ci.log` | PASS |
 
 ## Work completed
 
