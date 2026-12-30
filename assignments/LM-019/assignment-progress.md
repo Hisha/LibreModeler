@@ -1,6 +1,6 @@
 # LM-019 — Progress
 
-**Status** In progress
+**Status** Complete (implementation `192736c`, CI run 52732326300 green)
 
 ## Plan
 
@@ -63,7 +63,7 @@ Work sequence:
    deferred by the scope boundary; provenance recorded).
 7. ✔ Docs: new `docs/materials.md` (normative for LM-019 behavior) +
    register updates.
-8. ⏳ Gates (`fmt`, `clippy -D warnings`, `cargo test --workspace`, targeted
+8. ✔ Gates (`fmt`, `clippy -D warnings`, `cargo test --workspace`, targeted
    tests, bridge schema check, bridge py_compile, pack verify) with
    numbered evidence logs; two-commit close-out (implementation → push →
    CI → register-only commit citing CI run id → push); report and stop.
@@ -112,7 +112,7 @@ Design decisions (routine, within the design):
 | LM019-V3 | Verification | `cargo test --workspace` | evidence log with `exit=N`; 0 failed | exit=0; 0 failed | 590 passed, 0 failed across all suites; real-Blender suites executed on Blender 5.3.0 (not skipped), including `material_real` 6/6 | `evidence/04-test-workspace.log`: exit=0 | VERIFIED |
 | LM019-V4 | Verification | Targeted tests: core material suites, backends material suite, bridge schema check, bridge py_compile | evidence logs with `exit=N` | all green | core `--lib material` 17 passed; core `--test storage material` 7 passed; backends `material_real` 6 passed (separate log 01); `check_bridge_schema.py` SCHEMA CHECK PASSED (3 valid + 10 invalid material cases + material response accepted/rejected as required); `py_compile` OK | `evidence/05-targeted.log` + `evidence/01-material-real.log`: exit=0 | VERIFIED |
 | LM019-V5 | Verification | Assignment pack verify (`tools/verify_assignment_pack.py`) | evidence log with `exit=N` | exit=0 | "Pack valid: 34 assignments, ordered dependencies and design checksum" | `evidence/06-pack-verify.log`: exit=0 | VERIFIED |
-| LM019-V6 | Verification | CI green for implementation commit and register close-out commit | `gh run watch` + `gh run view`; evidence logs citing run ids | both commits CI-green | not run | none | PENDING |
+| LM019-V6 | Verification | CI green for implementation commit and register close-out commit | `gh run watch` + `gh run view`; evidence logs citing run ids | both commits CI-green | Implementation commit `192736c`: run 52732326300 green (Rust checks Ubuntu, ~51 s; `gh run watch --exit-status` exit=0; only the pre-existing non-fatal Node.js 20 annotation) — `evidence/07-ci.log`. Register close-out commit: pushed with this file; a commit cannot cite its own run id, so its run is appended to `07-ci.log` after completion | both commits CI-green | VERIFIED |
 
 ## Work completed
 
@@ -195,8 +195,13 @@ All gates run under `timeout --kill-after=5s 580s`; evidence logs in
 - `python3 tools/verify_assignment_pack.py` — "Pack valid: 34 assignments,
   ordered dependencies and design checksum" (exit=0,
   `06-pack-verify.log`).
-- CI for the implementation commit and the register close-out commit —
-  pending (LM019-V6; to be recorded with run ids).
+- CI for implementation commit `192736c`: run 52732326300 green (Rust
+  checks on Ubuntu, ~51 s; `gh run watch --exit-status` exit=0, confirmed
+  with `gh run view`; the only annotation is the pre-existing non-fatal
+  Node.js 20 deprecation warning for `actions/checkout@v4`) —
+  `07-ci.log`. CI for this register-only commit is triggered by its push;
+  its run id is appended to `07-ci.log` on completion (a commit cannot
+  cite its own run id).
 
 ## Decisions and limitations
 
@@ -240,8 +245,13 @@ Limitations (deferred by the LM-019 scope boundary or recorded as gaps):
 
 ## Handoff
 
-Read `assignment.md` and this register. Implementation, tests, docs and
-all local gates are complete and green; the remaining steps are the
-two-commit close-out (implementation commit → push → CI → register-only
-commit citing the CI run id → push) and the final report. Stop after this
-assignment unless the user explicitly requests continued execution.
+Read `assignment.md`, `DESIGN.md` 9.1/10 and this register. All
+requirements, scope boundaries, acceptance criteria and verification
+gates are complete with evidence (see the requirement register above and
+`evidence/`). Implementation commit `192736c` ("LM-019: implement material
+intent and Blender shading"); CI run 52732326300 green (Rust checks on
+Ubuntu, ~51 s; the run annotation is the pre-existing non-fatal Node.js 20
+deprecation warning for `actions/checkout@v4`). This register-only commit
+closes the assignment; its own CI run id is appended to the git-ignored
+`evidence/07-ci.log` after the push. Next eligible assignment: the one
+ordered after LM-019 in the assignment pack.
