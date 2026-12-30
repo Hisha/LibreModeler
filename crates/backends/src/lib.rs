@@ -30,7 +30,13 @@
 //!   workflow (LM-010; DESIGN.md M1 vertical slice): staged Blender
 //!   operations, geometry checks, the promotion gate, inspection renders
 //!   and the run report — no AI provider involved.
+//! - [`benchmark`]: the LM-018 spec-driven real-geometry fixture builder
+//!   (DESIGN.md 14.1, 16). It executes a versioned benchmark fixture's
+//!   general-operation plan against a [`StagedScene`], dispatching solely on
+//!   the general operation name (no per-fixture branching), so held-out
+//!   variations are built by the same code path as the original.
 
+pub mod benchmark;
 pub mod blender;
 pub mod blender_ops;
 pub mod contract_tests;
@@ -38,6 +44,7 @@ pub mod extensions;
 pub mod mock;
 pub mod workflow;
 
+pub use benchmark::{BuiltFixture, FixtureBuilder};
 pub use blender::{
     BRIDGE_OPERATIONS, BRIDGE_PROTOCOL_VERSION, BRIDGE_SCRIPT, BlenderConfig, BlenderVersion,
     BridgeError, BridgeRequest, BridgeResponse, DiscoveryReport, HealthResult, discover,

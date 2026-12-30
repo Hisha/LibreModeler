@@ -1,0 +1,196 @@
+{
+  "schema_version": 1,
+  "spec_id": "lm018-hard-surface-benchmark",
+  "spec_version": "1.0.0",
+  "fixture_family": "stepped_housing",
+  "description": "Versioned benchmark specification for LM-018 (DESIGN.md 16). A stepped-housing fixture family: a lower block unioned with an upper step, an offset through-opening and a 2x2 mounting-hole pattern, composed entirely from the general hard-surface operation registry. The original fixture and the held-out variations differ only in dimensions and arrangement; every fixture is built by the same generic operation dispatch, so no variation can be encoded as a special-purpose operation. This specification (geometry, tolerances, view alignment, minimum trial count and pass criteria) is defined before any evaluation runs.",
+  "units": "meters",
+  "tolerance_convention": "Blender reports float32-derived geometry; dimensions and positions are compared within the per-fixture tolerance_m (1e-6 m), the LM-016 WORKFLOW_TOLERANCE_M convention.",
+  "general_operations": [
+    "health",
+    "scene.describe",
+    "mesh.create_cylinder",
+    "mesh.create_cube",
+    "mesh.create_sphere",
+    "mesh.create_fixture",
+    "mesh.inspect",
+    "object.transform",
+    "object.set_parent",
+    "object.join",
+    "mesh.boolean_union",
+    "mesh.boolean_difference",
+    "mesh.boolean_intersect",
+    "mesh.bevel",
+    "mesh.array",
+    "object.apply_modifiers",
+    "view.render"
+  ],
+  "view_alignment": {
+    "views": ["front", "top", "right", "perspective"],
+    "projection": "orthographic for front/top/right; perspective for the perspective view",
+    "frame": "object centered on the world origin in x/y, base on z=0, Z-up, meters",
+    "render_width_px": 512,
+    "render_height_px": 512,
+    "alignment_note": "Orthographic views are axis-aligned with the object frame; no auto-alignment is applied (DESIGN.md 6.3: alignment is a documented precondition)."
+  },
+  "trial_protocol": {
+    "min_trials_per_fixture": 3,
+    "baseline": {
+      "id": "deterministic-no-provider",
+      "description": "The documented no-provider baseline (the LM-010 workflow pattern): build the fixture from the general operations and evaluate the numerical check plan only. No AI provider and no visual inspection are involved."
+    },
+    "guided": {
+      "id": "feedback-loop-visual-inspection",
+      "description": "The LM-014 feedback loop with the live VisualInspector (DESIGN.md 6.3/6.4) and bounded DimensionPolicy corrections, driven over the same fixture family and the same numerical check plan. The model's findings are advisory and never override a required numerical check (DESIGN.md 10.2).",
+      "max_cycles": 2,
+      "max_inferences": 2
+    },
+    "model_settings": {
+      "source": "environment",
+      "required_env": [
+        "LIBREMODELOR_PROVIDER_BASE_URL",
+        "LIBREMODELOR_PROVIDER_MODEL"
+      ],
+      "optional_env": [
+        "LIBREMODELOR_PROVIDER_API_KEY",
+        "LIBREMODELOR_PROVIDER_TOTAL_TIMEOUT_SECS"
+      ],
+      "note": "Endpoint configuration is read from the runtime environment and is never committed (assignment: 'Never record credentials or private endpoint secrets')."
+    },
+    "scoring": {
+      "pass": "A trial passes when every required numerical check passes: measured dimensions match the acceptance dimensions within tolerance_m, the outer bounds match, the solid is closed (no boundary/non-manifold/loose edges, all coordinates finite) and the connected-component count equals the acceptance value. For the guided arm the live inspection must also complete within the inference budget.",
+      "completion_rate": "Fraction of fixture trials that reach a terminal completed state within the configured budgets.",
+      "iterations": "Number of correction cycles the feedback loop used before promotion or stop.",
+      "interventions": "Number of human decision points (waiting outcomes) recorded across trials.",
+      "report": "Per-trial records (completion, achieved dimensions, visual findings, corrections, elapsed time, interventions) plus failures and limitations, published alongside the successful native files."
+    }
+  },
+  "fixtures": [
+    {
+      "id": "original",
+      "role": "original",
+      "description": "The reference stepped housing: a 0.24 m lower block, a 0.12 m upper step on the +x side overlapping by 1 cm, an r 0.03 m offset through-opening at (-0.06, 0) and a 2x2 pattern of r 0.015 m mounting holes on a 0.18 m pitch. This is the family LM-016's acceptance test composes from general operations.",
+      "dimensions": {
+        "block_size_m": 0.24,
+        "step_size_m": 0.12,
+        "step_center_m": [0.06, 0.0, 0.29],
+        "opening_radius_m": 0.03,
+        "opening_center_m": [-0.06, 0.0, 0.12],
+        "pin_radius_m": 0.015,
+        "pin_corner_m": [-0.09, -0.09, 0.12],
+        "pin_grid_pitch_m": 0.18,
+        "cutter_height_m": 0.4,
+        "cylinder_segments": 32,
+        "overall_dimensions_m": [0.24, 0.24, 0.35]
+      },
+      "acceptance": {
+        "bounds_min_m": [-0.12, -0.12, 0.0],
+        "bounds_max_m": [0.12, 0.12, 0.35],
+        "dimensions_m": [0.24, 0.24, 0.35],
+        "closed_solid": true,
+        "expected_connected_components": 1,
+        "tolerance_m": 1e-6
+      },
+      "operations": [
+        { "op": "mesh.create_cube", "object_id": "housing", "args": { "size_m": 0.24 } },
+        { "op": "object.transform", "object_id": "housing", "args": { "translation_m": [0.0, 0.0, 0.12], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.create_cube", "object_id": "step", "args": { "size_m": 0.12 } },
+        { "op": "object.transform", "object_id": "step", "args": { "translation_m": [0.06, 0.0, 0.29], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.boolean_union", "target_id": "housing", "operand_ids": ["step"], "args": { "solver": "exact" } },
+        { "op": "mesh.create_cylinder", "object_id": "opening", "args": { "radius_m": 0.03, "height_m": 0.4, "segments": 32 } },
+        { "op": "object.transform", "object_id": "opening", "args": { "translation_m": [-0.06, 0.0, 0.12], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.boolean_difference", "target_id": "housing", "operand_ids": ["opening"], "args": { "solver": "exact" } },
+        { "op": "mesh.create_cylinder", "object_id": "pin", "args": { "radius_m": 0.015, "height_m": 0.4, "segments": 32 } },
+        { "op": "object.transform", "object_id": "pin", "args": { "translation_m": [-0.09, -0.09, 0.12], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.array", "object_id": "pin", "args": { "count": 2, "offset_m": [0.18, 0.0, 0.0] } },
+        { "op": "mesh.array", "object_id": "pin", "args": { "count": 2, "offset_m": [0.0, 0.18, 0.0] } },
+        { "op": "mesh.boolean_difference", "target_id": "housing", "operand_ids": ["pin"], "args": { "solver": "exact" } },
+        { "op": "mesh.inspect", "object_id": "housing", "args": {} }
+      ]
+    },
+    {
+      "id": "heldout_a",
+      "role": "heldout",
+      "description": "Held-out variation 'compact_reversed': a smaller 0.20 m block with the 0.10 m step moved to the -x side, an r 0.028 m opening offset to (+0.03, 0) and a tighter r 0.015->0.012 m pin pattern on a 0.14 m pitch. Built by the same general operations with different data only.",
+      "dimensions": {
+        "block_size_m": 0.2,
+        "step_size_m": 0.1,
+        "step_center_m": [-0.05, 0.0, 0.24],
+        "opening_radius_m": 0.028,
+        "opening_center_m": [0.03, 0.0, 0.1],
+        "pin_radius_m": 0.012,
+        "pin_corner_m": [-0.07, -0.07, 0.1],
+        "pin_grid_pitch_m": 0.14,
+        "cutter_height_m": 0.4,
+        "cylinder_segments": 32,
+        "overall_dimensions_m": [0.2, 0.2, 0.29]
+      },
+      "acceptance": {
+        "bounds_min_m": [-0.1, -0.1, 0.0],
+        "bounds_max_m": [0.1, 0.1, 0.29],
+        "dimensions_m": [0.2, 0.2, 0.29],
+        "closed_solid": true,
+        "expected_connected_components": 1,
+        "tolerance_m": 1e-6
+      },
+      "operations": [
+        { "op": "mesh.create_cube", "object_id": "housing", "args": { "size_m": 0.2 } },
+        { "op": "object.transform", "object_id": "housing", "args": { "translation_m": [0.0, 0.0, 0.1], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.create_cube", "object_id": "step", "args": { "size_m": 0.1 } },
+        { "op": "object.transform", "object_id": "step", "args": { "translation_m": [-0.05, 0.0, 0.24], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.boolean_union", "target_id": "housing", "operand_ids": ["step"], "args": { "solver": "exact" } },
+        { "op": "mesh.create_cylinder", "object_id": "opening", "args": { "radius_m": 0.028, "height_m": 0.4, "segments": 32 } },
+        { "op": "object.transform", "object_id": "opening", "args": { "translation_m": [0.03, 0.0, 0.1], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.boolean_difference", "target_id": "housing", "operand_ids": ["opening"], "args": { "solver": "exact" } },
+        { "op": "mesh.create_cylinder", "object_id": "pin", "args": { "radius_m": 0.012, "height_m": 0.4, "segments": 32 } },
+        { "op": "object.transform", "object_id": "pin", "args": { "translation_m": [-0.07, -0.07, 0.1], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.array", "object_id": "pin", "args": { "count": 2, "offset_m": [0.14, 0.0, 0.0] } },
+        { "op": "mesh.array", "object_id": "pin", "args": { "count": 2, "offset_m": [0.0, 0.14, 0.0] } },
+        { "op": "mesh.boolean_difference", "target_id": "housing", "operand_ids": ["pin"], "args": { "solver": "exact" } },
+        { "op": "mesh.inspect", "object_id": "housing", "args": {} }
+      ]
+    },
+    {
+      "id": "heldout_b",
+      "role": "heldout",
+      "description": "Held-out variation 'grand_offset': a larger 0.28 m block with a 0.14 m step on the +x side overlapping by 2 cm, an r 0.035 m opening offset to (-0.06, +0.04) and an r 0.016 m pin pattern on a 0.20 m pitch. Built by the same general operations with different data only.",
+      "dimensions": {
+        "block_size_m": 0.28,
+        "step_size_m": 0.14,
+        "step_center_m": [0.07, 0.0, 0.33],
+        "opening_radius_m": 0.035,
+        "opening_center_m": [-0.06, 0.04, 0.14],
+        "pin_radius_m": 0.016,
+        "pin_corner_m": [-0.1, -0.1, 0.14],
+        "pin_grid_pitch_m": 0.2,
+        "cutter_height_m": 0.4,
+        "cylinder_segments": 32,
+        "overall_dimensions_m": [0.28, 0.28, 0.4]
+      },
+      "acceptance": {
+        "bounds_min_m": [-0.14, -0.14, 0.0],
+        "bounds_max_m": [0.14, 0.14, 0.4],
+        "dimensions_m": [0.28, 0.28, 0.4],
+        "closed_solid": true,
+        "expected_connected_components": 1,
+        "tolerance_m": 1e-6
+      },
+      "operations": [
+        { "op": "mesh.create_cube", "object_id": "housing", "args": { "size_m": 0.28 } },
+        { "op": "object.transform", "object_id": "housing", "args": { "translation_m": [0.0, 0.0, 0.14], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.create_cube", "object_id": "step", "args": { "size_m": 0.14 } },
+        { "op": "object.transform", "object_id": "step", "args": { "translation_m": [0.07, 0.0, 0.33], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.boolean_union", "target_id": "housing", "operand_ids": ["step"], "args": { "solver": "exact" } },
+        { "op": "mesh.create_cylinder", "object_id": "opening", "args": { "radius_m": 0.035, "height_m": 0.4, "segments": 32 } },
+        { "op": "object.transform", "object_id": "opening", "args": { "translation_m": [-0.06, 0.04, 0.14], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.boolean_difference", "target_id": "housing", "operand_ids": ["opening"], "args": { "solver": "exact" } },
+        { "op": "mesh.create_cylinder", "object_id": "pin", "args": { "radius_m": 0.016, "height_m": 0.4, "segments": 32 } },
+        { "op": "object.transform", "object_id": "pin", "args": { "translation_m": [-0.1, -0.1, 0.14], "rotation_rad": [0.0, 0.0, 0.0], "scale": 1.0 } },
+        { "op": "mesh.array", "object_id": "pin", "args": { "count": 2, "offset_m": [0.2, 0.0, 0.0] } },
+        { "op": "mesh.array", "object_id": "pin", "args": { "count": 2, "offset_m": [0.0, 0.2, 0.0] } },
+        { "op": "mesh.boolean_difference", "target_id": "housing", "operand_ids": ["pin"], "args": { "solver": "exact" } },
+        { "op": "mesh.inspect", "object_id": "housing", "args": {} }
+      ]
+    }
+  ]
+}

@@ -50,6 +50,16 @@
 //! dimensions). Reference records are persisted via
 //! [`ProjectStore::save_reference`]/[`ProjectStore::load_reference`]/
 //! [`ProjectStore::references`].
+//!
+//! LM-018 adds the benchmark specification and reporting in the
+//! [`benchmark`] module (DESIGN.md 10.4, 14, 15 M3, 16): a versioned
+//! stepped-housing fixture *family* (original plus held-out variations) with
+//! explicit dimensions, view alignment and acceptance thresholds; a
+//! structural generalization proof that every fixture composes only from the
+//! general operation registry (no special-purpose operations); acceptance
+//! evaluation of measured geometry; and per-trial records plus a report that
+//! publishes failures and limitations. Endpoint configuration is
+//! environment-sourced and never committed.
 
 /// Human-readable application name.
 pub const APP_NAME: &str = "LibreModeler";
@@ -67,6 +77,7 @@ pub fn describe() -> String {
 }
 
 pub mod backend;
+pub mod benchmark;
 pub mod capability;
 pub mod checks;
 pub mod contracts;
