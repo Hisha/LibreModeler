@@ -1,6 +1,7 @@
 # LM-018 — Progress
 
-**Status** Complete (implementation `3e172cb`, CI run 52657122020 green)
+**Status** Complete (implementation `3e172cb`, CI run 52657122020 green;
+post-close render-fidelity follow-up `94ad1e8`, CI run 52671914209 green)
 
 ## Plan
 
@@ -122,7 +123,7 @@ Design decisions (routine, within the design):
 | LM018-V2 | Verification | `cargo clippy --workspace --all-targets -- -D warnings` | evidence log with `exit=N` | exit=0 | exit=0 after `cargo clippy --fix` (mechanical lints: needless borrows, collapsible if) + manual `&PathBuf`→`&Path` fix | `evidence/04-clippy.log` | VERIFIED |
 | LM018-V3 | Verification | `cargo test --workspace` + targeted benchmark tests | evidence logs with `exit=N`; 0 failed | exit=0; 0 failed | workspace: 35 suites ok, 0 failed; targeted: 15 unit + 5 integration green, live test CI-inert skip verified | `evidence/05-test-workspace.log`, `06-targeted.log` | VERIFIED |
 | LM018-V4 | Verification | Assignment pack verify (`tools/verify_assignment_pack.py`) | evidence log with `exit=N` | exit=0 | "Pack valid: 34 assignments, ordered dependencies and design checksum" | `evidence/07-pack-verify.log` | VERIFIED |
-| LM018-V5 | Verification | CI green for implementation commit and register close-out commit | `gh run watch` + `gh run view` confirmation; evidence log citing run ids | both commits CI-green | | pending | PENDING |
+| LM018-V5 | Verification | CI green for implementation commit and register close-out commit | `gh run watch` + `gh run view` confirmation; evidence log citing run ids | both commits CI-green | implementation `3e172cb` → run 52657122020 green (38 s); register close `9a2c0e1` → run 52657282209 green (34 s); both re-confirmed with `gh run list --commit` during the follow-up. (This row was left PENDING at close-out although both runs were green; corrected here.) | `gh run view` confirmations recorded in Handoff; `evidence/13-ci-render-fix.log` (follow-up run) | VERIFIED |
 
 ## Work completed
 
@@ -248,6 +249,72 @@ See "Design decisions" above. Published limitations (in the reports and
    as *not run*) and the live test is inert by design — both are recorded
    honestly, never as passes.
 
+## Post-close follow-up — render fidelity (user-approved)
+
+After close-out, a follow-up was raised and approved: make the live tier's
+expected-extent frame genuinely fixed so the oversized render actually
+depicts the part crossing it, raise the render resolution, and add a scale
+reference — then re-run to regenerate evidence.
+
+### Corrected framing (investigation record)
+
+The initial concern — "the visual evidence was broken and the model missed
+the oversized discrepancy" — was **wrong**. Re-reading all 18 records
+round-by-round showed the model flagged the oversized discrepancy in **all
+9 guided trials** (round 1) and correctly stated "fits inside" (round 2).
+The committed artifacts (report limitations, `docs/benchmark.md`) were
+already accurate; nothing needed retraction. The real (smaller) issue: the
+render scaled the frame *with* the part, so it could never depict the
+"crossing" the inspection task asks about, and the render docstring
+("fixed reference") contradicted the code. The fix is a clarity /
+doc-accuracy / robustness improvement, not a detection-failure fix.
+
+### Changes (`crates/providers/tests/benchmark_live.rs`, commit `94ad1e8`)
+
+- The expected-extent frame is now truly **fixed** (never scaled); the part
+  is drawn scaled (1.0 inside, 1.1 crossing) **first**, frame on top, so the
+  frame stays visible where the part crosses it.
+- Resolution 64 → 256 px via a design-space mapping (`DESIGN=64`,
+  `PX_PER_UNIT=4`). The part geometry (body/step/opening/holes design
+  coords) is preserved exactly; only the scaling behavior changed.
+- Unlabeled tick ruler (bottom-left margin) as a fixed scale reference.
+  Unlabeled on purpose: the renders are schematic and the same schematic
+  serves every fixture (fixture id only affects the filename), so metric
+  labels would be fixture-inconsistent and dishonest. Absolute dimensions
+  remain gated numerically, not visually.
+- `INSPECTION_TASK` updated to mention the ruler.
+- Three deterministic regression guards (CI-inclusive, not env-gated): the
+  oversized render shows part pixels outside the frame, the correct render
+  does not, and the frame occupies identical pixels in both states. All
+  three would fail against the old frame-scaling code.
+- `docs/benchmark.md`: §3.3 (render description + guards), §4 (latest
+  results), §5 limitation 1 (schematic, no metric scale).
+
+### Re-run (configured endpoint, model `qwen4-35b-strata`)
+
+18/18 trials completed and passed, completion_rate 1.000, 24 advisory
+guided findings, 18 corrections, 0 interventions, 387.05 s, exit=0
+(`08-live-benchmark-render-fix.log`). Verified from the 9 record JSONs:
+**every oversized round contains at least one finding explicitly describing
+the part crossing the frame**, and the correct-state findings describe the
+fit. The original close-out artifacts (64×64 renders, 27 findings, 367.7 s)
+are preserved under `evidence/pre-render-fix/` (25 files: 18 records +
+6 renders + report).
+
+### Gates (follow-up)
+
+| Gate | Result | Evidence |
+|---|---|---|
+| `cargo fmt --all -- --check` | exit=0 | `09-fmt-render-fix.log` |
+| `cargo clippy --workspace --all-targets -- -D warnings` | exit=0 | `10-clippy-render-fix.log` |
+| `cargo test --workspace` | 558 passing test lines, 0 failed, exit=0 | `11-test-workspace-render-fix.log` |
+| `python3 tools/verify_assignment_pack.py` | pack valid, exit=0 | `12-pack-verify-render-fix.log` |
+| CI (commit `94ad1e8`) | run 52671914209 green (40 s, Rust checks Ubuntu) | `13-ci-render-fix.log` |
+
+Staged-geometry and advisory-findings limitations remain (unchanged); the
+render-fidelity fix addresses only the frame-scaling / resolution / scale-
+reference clarity issue.
+
 ## Handoff
 
 Read `assignment.md`, `DESIGN.md` 10.4/14/15-M3/16 and this register. All
@@ -256,6 +323,8 @@ are complete with evidence (see the requirement register above and
 `evidence/`). Implementation commit `3e172cb` ("LM-018: benchmark unseen
 hard-surface tasks"); CI run 52657122020 green (Rust checks on Ubuntu,
 38 s; the run annotation is a pre-existing non-fatal Node.js 20
-deprecation warning for `actions/checkout@v4`). This register-only commit
-closes the assignment. Next eligible assignment: the one ordered after
-LM-018 in the assignment pack.
+deprecation warning for `actions/checkout@v4`). The original register-only
+commit `9a2c0e1` closes the assignment; the post-close render-fidelity
+follow-up (implementation `94ad1e8`, CI run 52671914209 green) is recorded
+in the section above and closed by this register commit. Next eligible
+assignment: the one ordered after LM-018 in the assignment pack.
